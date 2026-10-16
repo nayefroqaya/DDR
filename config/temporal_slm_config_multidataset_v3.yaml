@@ -148,4 +148,4 @@ runtime:
 
 output:
   root: "results_temporal_slm_paper5"
-  scenario_dataset_dir: "benchmark_scenarios"
+  scenario_dataset_dir: "scenarios"
