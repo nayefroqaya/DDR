@@ -63,7 +63,7 @@ datasets:
       # Optional dataset-specific override example:
       # columns:
       #   id: "Node_block_id"
-      #   message: "Content"
+      #   message: "processed_EventTemplate"
       #   timestamp: "Timestamp"
       #   label: "Label"
 
