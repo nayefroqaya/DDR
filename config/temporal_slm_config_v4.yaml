@@ -39,9 +39,9 @@ datasets:
   root: "datasets"
 
   files:
-    train: "train.pkl"
-    val: "val.pkl"
-    test: "test.pkl"
+    train: "train_df.pkl"
+    val: "val_df.pkl"
+    test: "test_df.pkl"
 
   entries:
     BGL:
