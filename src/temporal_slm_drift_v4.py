@@ -1469,6 +1469,8 @@ def config_to_args(
     if not dataset_root.is_absolute():
         dataset_root = project_root / dataset_root
 
+    # The YAML folder may contain nested split folders, for example:
+    # BGL/1_BGL_Splitted_Datasets
     dataset_dir = (dataset_root / str(ds.get("folder", dataset_name))).resolve()
     files_cfg = require_cfg(datasets_cfg, "files")
 
@@ -2077,6 +2079,7 @@ def parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "BGL, HDFS, TH_1G, SP_150MB_ratio, or all. "
+            "BGL is configured at datasets/BGL/1_BGL_Splitted_Datasets/. "
             "If omitted, runtime.dataset from YAML is used."
         ),
     )

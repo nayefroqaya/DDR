@@ -7,9 +7,10 @@
 # project/
 # ├── datasets/
 # │   ├── BGL/
-# │   │   ├── train.pkl
-# │   │   ├── val.pkl
-# │   │   └── test.pkl
+# │   │   └── 1_BGL_Splitted_Datasets/
+# │   │       ├── train.pkl
+# │   │       ├── val.pkl
+# │   │       └── test.pkl
 # │   ├── HDFS/
 # │   │   ├── train.pkl
 # │   │   ├── val.pkl
@@ -45,7 +46,7 @@ datasets:
   entries:
     BGL:
       enabled: true
-      folder: "BGL"
+      folder: "BGL/1_BGL_Splitted_Datasets"
 
     HDFS:
       enabled: true
@@ -141,7 +142,7 @@ runtime:
   dataset: "BGL"
 
   # A | B | C | all
-  experiment: "all"
+  experiment: "A"
 
   seed: 42
   cpu_only: false
