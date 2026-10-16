@@ -119,7 +119,7 @@ training:
 
 anomaly:
   topk_fraction: 0.20
-  threshold_quantile: 0.99
+  threshold_quantile: 0.90
 
 drift:
   threshold_quantile: 0.99
