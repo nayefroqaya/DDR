@@ -19,3 +19,16 @@ venv/
 
 # Logs
 *.log
+# Ignore all datasets
+datasets/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# PyCharm
+.idea/
+
+# Logs
+*.log
