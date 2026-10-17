@@ -110,14 +110,14 @@ anomaly:
     time: 0.05
   topk_fraction: 0.05
   threshold_method: quantile
-  threshold_quantile: 0.95
+  threshold_quantile: 0.99 #0.95
   mad_k: 2.0
 drift:
   threshold_quantile: 0.95
   reference_window: 50
   recent_window: 5
   persistence: 2
-  min_coherence: 0.7
+  min_coherence: 0.8 #0.7
   adapt_alpha: 0.1
   score_weights:
     semantic: 0.5
