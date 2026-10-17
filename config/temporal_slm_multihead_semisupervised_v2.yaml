@@ -1,0 +1,226 @@
+# ============================================================
+# Paper 5 - Multi-Head Temporal-Semantic Anomaly/Drift Model
+# ============================================================
+#
+# Architecture:
+# processed_EventTemplate
+#   -> Template-ID embedding
+#   -> frozen MiniLM semantic embedding
+# timestamp
+#   -> delta-time -> Time2Vec
+#
+# [Template + Semantic + Time]
+#   -> Attention-GRU
+#   -> next-template head
+#   -> next-semantic head
+#   -> next-time-gap head
+#
+# The anomaly score combines robustly normalized:
+#   0.80 * template surprise
+# + 0.15 * semantic surprise
+# + 0.05 * time surprise
+#
+# TRAIN labels are used only to select normal Node_block_id sequences.
+# The model is then trained self-supervised on those normal sequences only.
+# VAL labels are used only to select normal validation sequences for
+# one-class score normalization and anomaly-threshold calibration.
+# TEST labels are used only for final evaluation metrics.
+# ============================================================
+
+project:
+  # This YAML lives in project/config/.
+  # ".." therefore resolves to the project root.
+  root: ".."
+
+datasets:
+  root: "datasets"
+
+  files:
+    train: "train_df.pkl"
+    val: "val_df.pkl"
+    test: "test_df.pkl"
+
+  entries:
+    BGL:
+      enabled: true
+      folder: "BGL/1_BGL_Splitted_Datasets"
+
+    HDFS:
+      enabled: true
+      folder: "HDFS"
+
+    TH_1G:
+      enabled: true
+      folder: "TH_1G"
+
+    SP_150MB_ratio:
+      enabled: true
+      folder: "SP_150MB_ratio"
+
+      # You can override columns per dataset if necessary:
+      # columns:
+      #   id: "Node_block_id"
+      #   message: "processed_EventTemplate"
+      #   timestamp: "Timestamp"
+      #   label: "Label"
+
+columns:
+  id: "Node_block_id"
+
+  # IMPORTANT: MiniLM and Template-ID both use this normalized template.
+  message: "processed_EventTemplate"
+
+  # null = auto-detect among Timestamp / Time / DateTime / etc.
+  timestamp: null
+
+  # null = auto-detect among Label / label / anomaly / etc.
+  label: null
+
+labels:
+  normal_values:
+    - "-"
+    - "normal"
+    - "0"
+    - "0.0"
+    - "false"
+    - "benign"
+    - "non-anomaly"
+    - "non_anomaly"
+    - "nonanomaly"
+
+experiments:
+  A:
+    enabled: true
+    name: "Original Benchmark"
+    description: "Original chronological test stream."
+
+  B:
+    enabled: true
+    name: "Controlled Sudden Drift"
+    description: "Controlled sudden semantic regime change."
+
+  C:
+    enabled: true
+    name: "Controlled Gradual Drift"
+    description: "Controlled gradual semantic regime change."
+
+model:
+  # Frozen compact semantic encoder.
+  slm_name: "sentence-transformers/all-MiniLM-L6-v2"
+
+  # Learned embedding for discrete template IDs.
+  template_embed_dim: 64
+
+  # Time2Vec dimension.
+  time_embed_dim: 16
+
+  # Attention-GRU.
+  gru_hidden: 256
+  gru_layers: 1
+  dropout: 0.10
+
+training:
+  # Semi-supervised one-class setting:
+  # use TRAIN labels only to retain normal Node_block_id sequences.
+  normal_only: true
+
+  # Chronological split of the NORMAL train sequences:
+  # 90% model fitting, 10% internal early stopping.
+  train_internal_ratio: 0.90
+
+  # Number of previous events used to predict the next event.
+  window_size: 10
+
+  batch_size: 256
+  embed_batch_size: 512
+
+  epochs: 30
+  patience: 5
+  learning_rate: 0.001
+
+  weight_decay: 0.00001
+  grad_clip: 5.0
+
+loss:
+  # Self-supervised training objective:
+  # L = 0.60*next-template CE
+  #   + 0.30*semantic cosine loss
+  #   + 0.10*time Huber loss
+  template: 0.60
+  semantic: 0.30
+  time: 0.10
+
+  # Small regularization for the next-template classifier.
+  label_smoothing: 0.05
+
+anomaly:
+  # Event anomaly score after robust component normalization:
+  # A_t = 0.80*S_template + 0.15*S_semantic + 0.05*S_time
+  score_weights:
+    template: 0.80
+    semantic: 0.15
+    time: 0.05
+
+  # Sequence score = mean of highest 5% event scores.
+  # This prevents a small number of strong anomalous events from being
+  # diluted by many normal events in the same Node_block_id.
+  topk_fraction: 0.05
+
+  # One-class threshold calibration:
+  # compute the threshold from NORMAL validation sequences only.
+  # Recommended default: 95th percentile of normal validation scores.
+  # Options: "quantile" or "mad".
+  threshold_method: "quantile"
+
+  threshold_quantile: 0.95
+
+  # Used only when threshold_method = "mad".
+  mad_k: 2.0
+
+drift:
+  # Validation-only drift threshold.
+  threshold_quantile: 0.99
+
+  # Compare historical and recent sequence semantic centroids.
+  reference_window: 50
+  recent_window: 10
+
+  # Consecutive drift votes before confirming DRIFT.
+  persistence: 3
+
+  # Recent semantic state must be internally coherent.
+  min_coherence: 0.70
+
+  # Used only by Drift-Adaptive:
+  # SLM and Attention-GRU remain frozen.
+  adapt_alpha: 0.10
+
+controlled_drift:
+  # Experiment B: number of first NEW-regime normal sequences
+  # labeled as transition/drift ground truth.
+  sudden_drift_label_window: 20
+
+  # Experiment C: middle transition region treated as DRIFT.
+  gradual_low: 0.30
+  gradual_high: 0.80
+
+  min_normal_sequences: 20
+
+runtime:
+  # BGL | HDFS | TH_1G | SP_150MB_ratio | all
+  dataset: "BGL"
+
+  # A | B | C | all
+  experiment: "all"
+
+  seed: 42
+
+  # false -> use CUDA automatically if available.
+  cpu_only: false
+
+output:
+  root: "results_temporal_slm_paper5"
+
+  # Saved inside each dataset split folder, e.g.
+  # datasets/BGL/1_BGL_Splitted_Datasets/scenarios/
+  scenario_dataset_dir: "scenarios"
