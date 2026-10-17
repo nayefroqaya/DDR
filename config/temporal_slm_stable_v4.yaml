@@ -1,0 +1,132 @@
+# ============================================================
+# Paper 5 - Stable Evaluation Version (v4)
+# ============================================================
+#
+# TRAIN:
+#   Semi-supervised one-class training on NORMAL Node_block_id only.
+#
+# ANOMALY:
+#   Multi-head Attention-GRU anomaly detector.
+#   Scores are computed ONCE on the original test sequences and frozen.
+#
+# EXPERIMENT A:
+#   Pure binary anomaly benchmark.
+#   Drift decisions are completely disabled.
+#
+# EXPERIMENTS B/C:
+#   Full anomaly + drift evaluation.
+#   Normal anomaly threshold: Q95 of NORMAL validation scores.
+#   Critical anomaly threshold: Q99.5 of NORMAL validation scores.
+#   Scores above the critical threshold remain ANOMALY and cannot be
+#   overridden by the drift detector.
+#
+# TEST labels are used only for final evaluation.
+# ============================================================
+
+project:
+  root: ..
+datasets:
+  root: datasets
+  files:
+    train: train.pkl
+    val: val.pkl
+    test: test.pkl
+  entries:
+    BGL:
+      enabled: true
+      folder: BGL/1_BGL_Splitted_Datasets
+    HDFS:
+      enabled: true
+      folder: HDFS
+    TH_1G:
+      enabled: true
+      folder: TH_1G
+    SP_150MB_ratio:
+      enabled: true
+      folder: SP_150MB_ratio
+columns:
+  id: Node_block_id
+  message: processed_EventTemplate
+  timestamp: null
+  label: null
+labels:
+  normal_values:
+  - '-'
+  - normal
+  - '0'
+  - '0.0'
+  - 'false'
+  - benign
+  - non-anomaly
+  - non_anomaly
+  - nonanomaly
+experiments:
+  A:
+    enabled: true
+    name: Original Benchmark
+    description: Original chronological test stream.
+  B:
+    enabled: true
+    name: Controlled Sudden Drift
+    description: Controlled sudden semantic regime change.
+  C:
+    enabled: true
+    name: Controlled Gradual Drift
+    description: Controlled gradual semantic regime change.
+model:
+  slm_name: sentence-transformers/all-MiniLM-L6-v2
+  template_embed_dim: 64
+  time_embed_dim: 16
+  gru_hidden: 256
+  gru_layers: 1
+  dropout: 0.1
+training:
+  normal_only: true
+  train_internal_ratio: 0.9
+  window_size: 10
+  batch_size: 256
+  embed_batch_size: 512
+  epochs: 30
+  patience: 5
+  learning_rate: 0.001
+  weight_decay: 1.0e-05
+  grad_clip: 5.0
+loss:
+  template: 0.6
+  semantic: 0.3
+  time: 0.1
+  label_smoothing: 0.05
+anomaly:
+  score_weights:
+    template: 0.8
+    semantic: 0.15
+    time: 0.05
+  topk_fraction: 0.05
+  threshold_method: quantile
+  threshold_quantile: 0.95
+  mad_k: 2.0
+  critical_threshold_quantile: 0.995
+drift:
+  threshold_quantile: 0.95
+  reference_window: 50
+  recent_window: 5
+  persistence: 2
+  min_coherence: 0.7
+  adapt_alpha: 0.1
+  score_weights:
+    semantic: 0.5
+    template: 0.35
+    time: 0.15
+controlled_drift:
+  sudden_drift_label_window: 20
+  gradual_low: 0.3
+  gradual_high: 0.8
+  min_normal_sequences: 20
+runtime:
+  dataset: BGL
+  experiment: all
+  seed: 42
+  cpu_only: false
+output:
+  root: results_temporal_slm_paper5
+  scenario_dataset_dir: scenarios
