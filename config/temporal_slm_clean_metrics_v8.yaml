@@ -52,13 +52,13 @@ datasets:
       folder: BGL/1_BGL_Splitted_Datasets
     HDFS:
       enabled: true
-      folder: HDFS
+      folder: HDFS/1_HDFS_Splitted_Datasets
     TH_1G:
       enabled: true
-      folder: TH_1G
+      folder: TH_1G/1_TH_1G_Splitted_Datasets
     SP_150MB_ratio:
       enabled: true
-      folder: SP_150MB_ratio
+      folder: SP_150MB_ratio/1_SP_150MB_ratio_Splitted_Datasets
 columns:
   id: Node_block_id
   message: processed_EventTemplate
@@ -140,7 +140,7 @@ controlled_drift:
   gradual_high: 0.8
   min_normal_sequences: 20
 runtime:
-  dataset: BGL
+  dataset: TH_1G
   experiment: all
   seed: 42
   cpu_only: false
