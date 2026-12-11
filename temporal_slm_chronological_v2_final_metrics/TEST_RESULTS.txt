@@ -1,0 +1,10 @@
+V2 Final Metrics — verification in current environment
+Python compilation: PASS
+Scenario tests (order, raw-event provenance, labels, shared events, post-change regime, frozen reuse and corruption rejection): PASS
+Synthetic BGL and HDFS end-to-end smoke tests with mock encoder: PASS
+Baseline evaluator agreement with proposed binary metrics: PASS
+Combined and separate report schemas: PASS
+Drift report includes B/C only: PASS
+Stabilization metric and adaptation-report files absent: PASS
+Real server datasets and real MiniLM: NOT TESTED
+Third-party baseline model training and drift-detector implementations: NOT INCLUDED
