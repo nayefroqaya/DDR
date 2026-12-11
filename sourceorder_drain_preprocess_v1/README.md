@@ -71,3 +71,7 @@ python src/prepare_sourceorder_from_drain.py \
 ## Paper wording
 
 > We reconstruct the chronological benchmark directly from the Drain-parsed structured logs. Events are ordered causally using timestamps, with source-line order as an explicitly recorded fallback. For HDFS, the native BlockId is retained as the sequence unit and blocks spanning temporal partition boundaries are purged. For BGL, Thunderbird, and Spirit, the raw chronological event stream is partitioned into training, validation, and test periods before constructing non-overlapping 120-event windows independently within each partition. This prevents windows or raw source events from crossing temporal boundaries. Sequence identifiers and raw-event provenance are additionally verified to be disjoint across all partitions.
+
+## HDFS internal validation audit fix
+
+The validation audit now mirrors V2's `strict_internal_split` (minimum four sequences per subset). The target calibration fraction is 50%; whole blocks spanning the internal cut are excluded from both effective subsets, so retained counts need not be exactly equal. The full outer validation PKL is preserved: V2 performs the same purge during preflight and training. The audit checks BlockID, SourceRowId and EventOrder overlap, strict event-order separation and complete sequence accounting. Main train/validation/test assignment and window construction are unchanged.

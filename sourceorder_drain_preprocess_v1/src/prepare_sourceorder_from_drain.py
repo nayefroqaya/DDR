@@ -398,20 +398,53 @@ def temporal_audit(parts: Dict[str, pd.DataFrame]) -> dict:
 
 
 def validation_calibration_audit(val_df: pd.DataFrame, fraction: float) -> dict:
-    seq = (val_df.groupby("Node_block_id", as_index=False)
-           .agg(start_order=("EventOrder", "min"), end_order=("EventOrder", "max"))
-           .sort_values(["start_order", "end_order", "Node_block_id"])
-           .reset_index(drop=True))
-    if len(seq) < 2:
-        return {"calibration_sequences": int(len(seq)), "development_sequences": 0, "block_id_overlap": 0, "calibration_before_development": False, "passed": False}
-    cut = max(1, min(len(seq) - 1, int(math.floor(len(seq) * fraction))))
-    cal = seq.iloc[:cut]
-    dev = seq.iloc[cut:]
-    cal_ids = set(cal["Node_block_id"].astype(str))
-    dev_ids = set(dev["Node_block_id"].astype(str))
-    overlap = cal_ids & dev_ids
-    ordered = int(cal["end_order"].max()) < int(dev["start_order"].min())
-    return {"calibration_sequences": len(cal_ids), "development_sequences": len(dev_ids), "block_id_overlap": len(overlap), "calibration_before_development": bool(ordered), "passed": bool(len(overlap) == 0 and ordered)}
+    """Mirror V2 strict_internal_split for validation (minimum=4).
+
+    This is an audit of the effective internal subsets: keep the complete
+    outer val.pkl. V2 excludes crossing blocks when it creates those subsets.
+    Never split a block or move an event across the internal time boundary.
+    """
+    minimum = 4
+    if not 0.2 <= fraction <= 0.8:
+        raise ValueError("validation.calibration_fraction must be between 0.2 and 0.8")
+    if val_df[["Node_block_id", "SourceRowId", "EventOrder"]].isna().any().any():
+        raise ValueError("Null sequence ID or provenance in validation")
+    ids = val_df["Node_block_id"].astype(str)
+    if ids.nunique() != val_df["Node_block_id"].nunique():
+        raise ValueError("Ambiguous string-normalized validation sequence IDs")
+    bounds = (val_df.groupby("Node_block_id", sort=False)["EventOrder"]
+              .agg(["min", "max"]).sort_values("min", kind="mergesort"))
+    if len(bounds) < 2 * minimum:
+        return {"total_validation_sequences": int(len(bounds)),
+                "passed": False, "reason": "too few validation sequences"}
+    cut = max(minimum, min(len(bounds)-minimum, int(round(len(bounds)*fraction))))
+    boundary = int(bounds.iloc[cut]["min"])
+    cal_ids = set(bounds.index[bounds["max"] < boundary].astype(str))
+    dev_ids = set(bounds.index[bounds["min"] >= boundary].astype(str))
+    purged_ids = set(bounds.index.astype(str)) - cal_ids - dev_ids
+    cal = val_df[ids.isin(cal_ids)]
+    dev = val_df[ids.isin(dev_ids)]
+    id_overlap = len(cal_ids & dev_ids)
+    src_overlap = len(set(cal.SourceRowId.unique()) & set(dev.SourceRowId.unique()))
+    order_overlap = len(set(cal.EventOrder.unique()) & set(dev.EventOrder.unique()))
+    ordered = bool(not cal.empty and not dev.empty and cal.EventOrder.max() < dev.EventOrder.min())
+    accounted = len(cal_ids) + len(dev_ids) + len(purged_ids) == len(bounds)
+    passed = (len(cal_ids) >= minimum and len(dev_ids) >= minimum and
+              id_overlap == src_overlap == order_overlap == 0 and ordered and accounted)
+    return {
+        "total_validation_sequences": int(len(bounds)),
+        "calibration_sequences": len(cal_ids),
+        "development_sequences": len(dev_ids),
+        "purged_boundary_sequences": len(purged_ids),
+        "boundary_event_order": boundary,
+        "block_id_overlap": id_overlap,
+        "source_row_overlap": src_overlap,
+        "event_order_overlap": order_overlap,
+        "calibration_before_development": ordered,
+        "all_sequences_accounted_for": bool(accounted),
+        "outer_validation_preserved": True,
+        "passed": bool(passed),
+    }
 
 
 def sequence_stats(df: pd.DataFrame) -> dict:
