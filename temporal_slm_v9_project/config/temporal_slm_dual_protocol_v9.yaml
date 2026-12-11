@@ -1,0 +1,200 @@
+# ============================================================
+# Paper 5 - Final Dual-Protocol Project v9
+# ============================================================
+#
+# RANDOM protocol:
+#   Uses your existing sequence-disjoint random train.pkl / val.pkl / test.pkl.
+#
+# CHRONOLOGICAL protocol:
+#   Can be generated directly from the union of those existing RANDOM PKLs.
+#   v9 globally orders events by timestamp, creates 60/10/30 temporal cut
+#   points, assigns only COMPLETE Node_block_id sequences, and purges any
+#   sequence crossing a temporal boundary.
+#
+# Mandatory checks:
+#   - random train/val/test Node_block_id overlap = 0
+#   - chronological train/val/test Node_block_id overlap = 0
+#   - chronological train -> val -> test temporal separation
+#   - validation calibration/development Node_block_id overlap = 0
+#   - source ID/row accounting = outputs + purged
+#
+# Stages:
+#   --stage prepare   Create chronological PKLs only
+#   --stage check     Run preflight checks only
+#   --stage run       Run selected existing protocol(s)
+#   --stage all       Prepare chronology when needed + check + run
+# ============================================================
+
+project:
+  root: ..
+datasets:
+  root: datasets
+  files:
+    train: train.pkl
+    val: val.pkl
+    test: test.pkl
+  entries:
+    BGL:
+      enabled: true
+      split_modes:
+        random:
+          folder: BGL/1_BGL_Splitted_Datasets
+        chronological:
+          folder: BGL/2_BGL_Chrono_Splitted_Datasets
+    HDFS:
+      enabled: true
+      split_modes:
+        random:
+          folder: HDFS/1_HDFS_Splitted_Datasets
+        chronological:
+          folder: HDFS/2_HDFS_Chrono_Splitted_Datasets
+    TH_1G:
+      enabled: true
+      split_modes:
+        random:
+          folder: TH_1G/1_TH_1G_Splitted_Datasets
+        chronological:
+          folder: TH_1G/2_TH_1G_Chrono_Splitted_Datasets
+    SP_150MB_ratio:
+      enabled: true
+      split_modes:
+        random:
+          folder: SP_150MB_ratio/1_SP_150MB_ratio_Splitted_Datasets
+        chronological:
+          folder: SP_150MB_ratio/2_SP_150MB_ratio_Chrono_Splitted_Datasets
+columns:
+  id: Node_block_id
+  message: processed_EventTemplate
+  timestamp: null
+  label: null
+labels:
+  normal_values:
+  - '-'
+  - normal
+  - '0'
+  - '0.0'
+  - 'false'
+  - benign
+  - non-anomaly
+  - non_anomaly
+  - nonanomaly
+preparation:
+  chronological_from_random:
+    train_ratio: 0.6
+    val_ratio: 0.1
+    test_ratio: 0.3
+    boundary_basis: events
+    purge_boundary_crossing_sequences: true
+experiments:
+  A:
+    enabled: true
+    name: Original Benchmark
+    description: Original chronological test stream.
+  B:
+    enabled: true
+    name: Controlled Sudden Drift
+    description: Controlled sudden semantic regime change.
+  C:
+    enabled: true
+    name: Controlled Gradual Drift
+    description: Controlled gradual semantic regime change.
+model:
+  slm_name: sentence-transformers/all-MiniLM-L6-v2
+  template_embed_dim: 64
+  time_embed_dim: 16
+  gru_hidden: 256
+  gru_layers: 1
+  dropout: 0.1
+training:
+  normal_only: true
+  train_internal_ratio: 0.9
+  window_size: 10
+  batch_size: 256
+  embed_batch_size: 512
+  epochs: 30
+  patience: 5
+  learning_rate: 0.001
+  weight_decay: 1.0e-05
+  grad_clip: 5.0
+loss:
+  template: 0.6
+  semantic: 0.3
+  time: 0.1
+  label_smoothing: 0.05
+anomaly:
+  score_weights:
+    template: 0.8
+    semantic: 0.15
+    time: 0.05
+  topk_fraction: 0.05
+  threshold_method: quantile
+  threshold_quantile: 0.95
+  mad_k: 2.0
+  critical_threshold_quantile: 0.995
+drift:
+  threshold_quantile: 0.99
+  reference_window: 50
+  recent_window: 5
+  persistence: 2
+  min_coherence: 0.8
+  adapt_alpha: 0.1
+  score_weights:
+    semantic: 0.5
+    template: 0.35
+    time: 0.15
+  component_threshold_quantile: 0.99
+  min_component_agreement: 2
+controlled_drift:
+  sudden_drift_label_window: 20
+  gradual_low: 0.3
+  gradual_high: 0.8
+  min_normal_sequences: 20
+runtime:
+  dataset: BGL
+  experiment: all
+  seed: 42
+  cpu_only: false
+  split_mode: random
+output:
+  root: results_temporal_slm_paper5_v9
+  scenario_dataset_dir: scenario_datasets
+validation:
+  calibration_fraction: 0.5
+  drift_tuning:
+    combined_quantiles:
+    - 0.95
+    - 0.97
+    - 0.99
+    component_quantiles:
+    - 0.95
+    - 0.97
+    - 0.99
+    min_component_agreement:
+    - 1
+    - 2
+    min_coherence:
+    - 0.7
+    - 0.75
+    - 0.8
+    persistence:
+    - 2
+    - 3
+evaluation:
+  stabilization_window: 5
+  report_binary:
+  - precision
+  - recall
+  - f1
+  - support
+  report_drift:
+  - detected
+  - missed
+  - detection_delay
+  - false_alarms_before_change
+  - false_alarms_per_1000_pre_change
+  report_adaptation:
+  - stabilized
+  - stabilization_delay
+  - post_change_normal_rate
+  - post_change_false_anomaly_rate
+  - post_change_residual_drift_rate
