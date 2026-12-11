@@ -1,0 +1,31 @@
+paths:
+  source_csv: "../datasets/{dataset}/{dataset}.log_structured.csv"
+  output_dir: "../datasets/{dataset}/2_{dataset}_Chrono_Splitted_Datasets"
+
+preprocessing:
+  split_ratios: [0.60, 0.10, 0.30]
+  window_size: 120
+  stride: 120
+
+timestamp:
+  column: null
+  candidates: [Timestamp, timestamp, DateTime, Datetime, datetime, TimeStamp, time_stamp]
+  date_time_pairs:
+    - [Date, Time]
+    - [date, time]
+  min_parse_ratio: 0.95
+  fallback_order_columns: [LineId, line_id]
+  allow_source_row_fallback: true
+
+labels:
+  event_label_candidates: [Label, label, BinaryLabel, is_anomaly, Anomaly]
+  sequence_label_candidates: [Label, label, BinaryLabel]
+
+hdfs:
+  id_candidates: [Node_block_id, BlockId, block_id, blk_id]
+  content_column: Content
+  block_regex: "(blk_-?\\d+)"
+  label_files: [anomaly_label.csv, HDFS_anomaly_label.csv]
+
+validation:
+  calibration_fraction: 0.50
