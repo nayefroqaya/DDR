@@ -1,0 +1,3993 @@
+"""V2: chronological PKL-only anomaly + controlled drift benchmark.
+Based on the previous multi-head Attention-GRU implementation.
+Inference unit: completed sequence (not early event-level alerts).
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import hashlib
+import itertools
+import json
+import math
+import random
+from dataclasses import dataclass, asdict
+from types import SimpleNamespace
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import yaml
+try:
+    from sentence_transformers import SentenceTransformer
+except ImportError:
+    SentenceTransformer = None
+from controlled_scenarios import build_event_scenarios, export_frozen
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_recall_fscore_support,
+)
+from torch.utils.data import DataLoader, Dataset
+
+
+# ============================================================================
+# 1) RUNTIME CONFIGURATION
+# ============================================================================
+#
+# All experiment settings are loaded from a YAML file.
+# The default file distributed with this script is:
+#     temporal_slm_config.yaml
+#
+# These globals are initialized from YAML in main().
+# ============================================================================
+
+DATA = {}
+SCENARIOS = {}
+DEFAULT_ID_COL = "Node_block_id"
+
+MESSAGE_CANDIDATES = [
+    "processed_EventTemplate",
+    "Processed_EventTemplate",
+    "processed_event_template",
+    "EventTemplate",
+    "event_template",
+    "message",
+    "Message",
+    "LogMessage",
+    "log_message",
+    "Content",
+    "content",
+    "log",
+    "Log",
+]
+
+TIME_CANDIDATES = [
+    "timestamp", "Timestamp", "time", "Time", "DateTime", "datetime",
+    "Date", "date",
+]
+
+LABEL_CANDIDATES = [
+    "label", "Label", "anomaly", "Anomaly", "target", "Target",
+]
+
+NORMAL_LABEL_STRINGS = {
+    "-", "normal", "0", "0.0", "false", "benign", "non-anomaly",
+    "non_anomaly", "nonanomaly",
+}
+
+# ============================================================================
+# 2) GENERAL UTILITIES
+# ============================================================================
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def load_pickle_read_only(path: str) -> pd.DataFrame:
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Dataset not found: {p.resolve()}")
+    obj = pd.read_pickle(p)
+    if not isinstance(obj, pd.DataFrame):
+        raise TypeError(f"{path} must contain a pandas DataFrame.")
+    # All downstream modifications happen on copies only.
+    return obj.copy(deep=True)
+
+
+def resolve_column(
+    df: pd.DataFrame,
+    explicit: Optional[str],
+    candidates: Sequence[str],
+    required: bool = True,
+) -> Optional[str]:
+    if explicit:
+        if explicit not in df.columns:
+            raise KeyError(
+                f"Column '{explicit}' not found. Available: {list(df.columns)}"
+            )
+        return explicit
+
+    for c in candidates:
+        if c in df.columns:
+            return c
+
+    if required:
+        raise KeyError(
+            f"Could not infer a required column. Tried {list(candidates)}. "
+            f"Available: {list(df.columns)}"
+        )
+    return None
+
+
+def normalize_timestamps(df: pd.DataFrame, time_col: str) -> pd.DataFrame:
+    out = df.copy()
+    parsed = pd.to_datetime(out[time_col], errors="coerce", utc=True)
+    if parsed.isna().any():
+        raise ValueError(f"{time_col}: missing/invalid real timestamps. Rebuild Drain PKLs with valid timestamps; EventOrder is not elapsed time.")
+    out[time_col] = parsed.astype("datetime64[ns, UTC]")
+    return out
+
+
+def chronological_sort(df: pd.DataFrame, id_col: str, time_col: str) -> pd.DataFrame:
+    return df.sort_values(["EventOrder", "SourceRowId"], kind="mergesort").reset_index(drop=True)
+
+
+def check_split_id_leakage(
+    train_df: pd.DataFrame,
+    val_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    id_col: str,
+) -> None:
+    tr = set(train_df[id_col].astype(str).unique())
+    va = set(val_df[id_col].astype(str).unique())
+    te = set(test_df[id_col].astype(str).unique())
+
+    overlaps = {
+        "train ∩ val": tr & va,
+        "train ∩ test": tr & te,
+        "val ∩ test": va & te,
+    }
+    bad = {k: sorted(v) for k, v in overlaps.items() if v}
+    if bad:
+        lines = ["DATA LEAKAGE DETECTED: Node_block_id occurs in multiple splits."]
+        for name, values in bad.items():
+            sample = values[:20]
+            lines.append(f"  {name}: {sample}" + (" ..." if len(values) > 20 else ""))
+        raise RuntimeError("\n".join(lines))
+
+
+def sequence_ids_in_time_order(df, id_col, time_col):
+    return (df.groupby(id_col, sort=False)["EventOrder"].min().sort_values(kind="mergesort").index.astype(str).tolist())
+
+
+def strict_internal_split(df, id_col, fraction, minimum, name):
+    bounds = df.groupby(id_col, sort=False)["EventOrder"].agg(["min", "max"]).sort_values("min", kind="mergesort")
+    if len(bounds) < 2 * minimum:
+        raise ValueError(f"{name}: need at least {2*minimum} sequences")
+    cut = max(minimum, min(len(bounds)-minimum, int(round(len(bounds)*fraction))))
+    boundary = int(bounds.iloc[cut]["min"])
+    left = set(bounds.index[bounds["max"] < boundary].astype(str))
+    right = set(bounds.index[bounds["min"] >= boundary].astype(str))
+    purged = set(bounds.index.astype(str)) - left - right
+    if len(left)<minimum or len(right)<minimum:
+        raise ValueError(f"{name}: too few groups after boundary purge: {len(left)}/{len(right)}")
+    if left & right: raise ValueError(f"{name}: BlockID overlap")
+    l = df[df[id_col].astype(str).isin(left)]
+    r = df[df[id_col].astype(str).isin(right)]
+    if l.EventOrder.max() >= r.EventOrder.min(): raise ValueError(f"{name}: temporal overlap")
+    if set(l.SourceRowId.unique()) & set(r.SourceRowId.unique()): raise ValueError(f"{name}: source-event overlap")
+    print(f"[{name}] left={len(left)} right={len(right)} purged={len(purged)} overlap=0")
+    return left,right,purged
+
+
+def split_train_by_sequence_time(train_df, id_col, time_col, ratio):
+    fit,stop,_ = strict_internal_split(train_df,id_col,ratio,2,"TRAIN fit/stop")
+    return fit,stop
+
+
+def is_normal_label(value) -> bool:
+    if pd.isna(value):
+        return False
+    return str(value).strip().lower() in NORMAL_LABEL_STRINGS
+
+
+def sequence_binary_label(group: pd.DataFrame, label_col: Optional[str]) -> Optional[int]:
+    if not label_col or label_col not in group.columns:
+        return None
+    # Sequence anomalous if ANY event is anomalous.
+    return int(any(not is_normal_label(v) for v in group[label_col].tolist()))
+
+
+def partition_sequence_ids_by_label(
+    df: pd.DataFrame,
+    id_col: str,
+    label_col: str,
+) -> Tuple[set, set]:
+    """
+    Semi-supervised one-class partition of TRAIN sequence IDs.
+
+    A sequence is NORMAL only if every event in that Node_block_id has a
+    recognized normal label. If any event is anomalous/non-normal, the whole
+    sequence is assigned to the anomalous set.
+
+    These labels are used only for TRAIN selection, never as targets for the
+    Attention-GRU.
+    """
+    if not label_col or label_col not in df.columns:
+        raise ValueError(
+            "Normal-only semi-supervised training requires a TRAIN label column."
+        )
+
+    normal_ids: set = set()
+    anomalous_ids: set = set()
+
+    for block_id, group in df.groupby(id_col, sort=False):
+        y = sequence_binary_label(group, label_col)
+        bid = str(block_id)
+
+        if y == 0:
+            normal_ids.add(bid)
+        else:
+            anomalous_ids.add(bid)
+
+    if normal_ids & anomalous_ids:
+        raise RuntimeError(
+            "Internal error: a Node_block_id was assigned to both normal and anomalous sets."
+        )
+
+    return normal_ids, anomalous_ids
+
+
+
+
+def split_validation_ids_chronologically(df, id_col, time_col, calibration_fraction):
+    cal,dev,_ = strict_internal_split(df,id_col,calibration_fraction,4,"VAL calibration/development")
+    return cal,dev
+
+
+def filter_sequence_table_by_ids(
+    seq_df: pd.DataFrame,
+    ids: set,
+) -> pd.DataFrame:
+    return (
+        seq_df[
+            seq_df["Node_block_id"].astype(str).isin(ids)
+        ]
+        .sort_values("original_position", kind="mergesort")
+        .reset_index(drop=True)
+        .copy()
+    )
+
+
+# ============================================================================
+# 3) EMBEDDINGS: CHUNKED + DISK CACHED TO REDUCE RAM PRESSURE
+# ============================================================================
+
+def dataset_fingerprint(
+    path: str,
+    df: pd.DataFrame,
+    message_col: str,
+    model_name: str,
+) -> str:
+    p = Path(path)
+    h = hashlib.sha256()
+    h.update(str(p.resolve()).encode())
+    h.update(str(p.stat().st_size).encode())
+    h.update(str(p.stat().st_mtime_ns).encode())
+    h.update(model_name.encode())
+    h.update(message_col.encode())
+    h.update(str(len(df)).encode())
+
+    h.update(pd.util.hash_pandas_object(df[message_col].astype(str), index=False).to_numpy().tobytes())
+    return h.hexdigest()[:20]
+
+
+def encode_to_memmap(df, dataset_path, message_col, slm, model_name, cache_dir, batch_size):
+    cache_dir.mkdir(parents=True,exist_ok=True)
+    codes, unique = pd.factorize(df[message_col].astype(str),sort=False)
+    fp=dataset_fingerprint(dataset_path,df,message_col,model_name)
+    path=cache_dir/f"embeddings_{fp}.npy"
+    if path.exists():
+        arr=np.load(path,mmap_mode="r")
+        if arr.shape[0]==len(df): return arr
+    emb=slm.encode(unique.tolist(),batch_size=batch_size,convert_to_numpy=True,normalize_embeddings=True,show_progress_bar=False).astype(np.float32)
+    tmp=path.with_suffix(".tmp.npy")
+    mm=np.lib.format.open_memmap(tmp,mode="w+",dtype=np.float32,shape=(len(df),emb.shape[1]))
+    for start in range(0,len(df),50000): mm[start:start+50000]=emb[codes[start:start+50000]]
+    mm.flush(); del mm
+    tmp.replace(path)
+    return np.load(path,mmap_mode="r")
+
+
+class TimeScaler:
+    def __init__(self):
+        self.mean_ = 0.0
+        self.std_ = 1.0
+
+    def fit(
+        self,
+        df: pd.DataFrame,
+        id_col: str,
+        time_col: str,
+        selected_ids: Optional[set] = None,
+    ) -> None:
+        vals: List[float] = []
+        for block_id, g in df.groupby(id_col, sort=False):
+            if selected_ids is not None and str(block_id) not in selected_ids:
+                continue
+            g = g.sort_values("EventOrder", kind="mergesort")
+            t = g[time_col].astype("int64").to_numpy(dtype=np.int64) / 1e9
+            if len(t) == 0:
+                continue
+            dt = np.diff(t, prepend=t[0])
+            dt = np.log1p(np.maximum(dt, 0.0))
+            vals.extend(dt.tolist())
+
+        arr = np.asarray(vals, dtype=np.float32)
+        if len(arr):
+            self.mean_ = float(arr.mean())
+            self.std_ = float(arr.std() + 1e-8)
+
+    def transform_times(self, times: pd.Series) -> np.ndarray:
+        t = times.astype("int64").to_numpy(dtype=np.int64) / 1e9
+        dt = np.diff(t, prepend=t[0])
+        dt = np.log1p(np.maximum(dt, 0.0))
+        return ((dt - self.mean_) / self.std_).astype(np.float32)
+
+
+class Time2Vec(nn.Module):
+    def __init__(self, out_dim: int):
+        super().__init__()
+        if out_dim < 2:
+            raise ValueError("Time2Vec dimension must be at least 2.")
+        self.linear = nn.Linear(1, 1)
+        self.periodic = nn.Linear(1, out_dim - 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [batch, window, 1]
+        return torch.cat([self.linear(x), torch.sin(self.periodic(x))], dim=-1)
+
+
+# ============================================================================
+# 5) TEMPLATE VOCABULARY + LAZY WINDOW DATASET
+# ============================================================================
+
+class TemplateVocabulary:
+    """
+    Vocabulary derived from processed_EventTemplate text.
+
+    ID 0 is reserved for templates not seen in TRAIN.
+    In semi-supervised one-class mode, TRAIN labels are used only before this
+    class to select normal training sequences. The vocabulary itself is fitted
+    only on the normal TRAIN-fit subset.
+    """
+    UNK_TOKEN = "<UNK>"
+    UNK_ID = 0
+    BOS_ID = 1
+    BOS_TOKEN = "<BOS>"
+
+    def __init__(self):
+        self.template_to_id: Dict[str, int] = {self.UNK_TOKEN: self.UNK_ID, self.BOS_TOKEN: self.BOS_ID}
+        self.id_to_template: List[str] = [self.UNK_TOKEN, self.BOS_TOKEN]
+
+    def fit(self, values: Sequence[str]) -> None:
+        counts = pd.Series([str(v) for v in values]).value_counts()
+        # Frequency order gives stable/common templates smaller IDs.
+        for template in counts.index.tolist():
+            if template not in self.template_to_id:
+                self.template_to_id[template] = len(self.id_to_template)
+                self.id_to_template.append(template)
+
+    def encode(self, values: Sequence[str]) -> np.ndarray:
+        return np.asarray(
+            [self.template_to_id.get(str(v), self.UNK_ID) for v in values],
+            dtype=np.int64,
+        )
+
+    def __len__(self) -> int:
+        return len(self.id_to_template)
+
+    def to_dict(self) -> dict:
+        return {
+            "unknown_id": self.UNK_ID,
+            "bos_id": self.BOS_ID,
+            "vocab_size": len(self),
+            "templates": self.id_to_template,
+        }
+
+
+class SequenceWindowDataset(Dataset):
+    """
+    Each sample stays strictly inside one Node_block_id.
+
+    Input:
+        previous WINDOW_SIZE template IDs
+        previous WINDOW_SIZE MiniLM embeddings
+        previous WINDOW_SIZE normalized time gaps
+
+    Targets:
+        next template ID
+        next MiniLM embedding
+        next normalized time gap
+    """
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        semantic_embeddings: np.ndarray,
+        template_ids: np.ndarray,
+        id_col: str,
+        time_col: str,
+        time_scaler: TimeScaler,
+        window_size: int,
+        selected_ids: Optional[set] = None,
+        return_meta: bool = False,
+    ):
+        self.semantic_embeddings = semantic_embeddings
+        self.template_ids = np.asarray(template_ids, dtype=np.int64)
+        self.window_size = int(window_size)
+        self.return_meta = return_meta
+
+        self.group_rows: List[np.ndarray] = []
+        self.group_dt: List[np.ndarray] = []
+        self.group_ids: List[str] = []
+        self.window_counts: List[int] = []
+
+        for block_id, g in df.groupby(id_col, sort=False):
+            bid = str(block_id)
+            if selected_ids is not None and bid not in selected_ids:
+                continue
+
+            g = g.sort_values("EventOrder", kind="mergesort")
+            rows = g.index.to_numpy(dtype=np.int64)
+
+            dt = time_scaler.transform_times(g[time_col])
+
+            self.group_rows.append(rows)
+            self.group_dt.append(dt)
+            self.group_ids.append(bid)
+            self.window_counts.append(len(rows))
+
+        self.cumulative = np.cumsum(self.window_counts, dtype=np.int64)
+        self.total = int(self.cumulative[-1]) if len(self.cumulative) else 0
+
+        if self.total == 0:
+            raise ValueError(
+                f"No windows created with window_size={self.window_size}. "
+                "Reduce training.window_size or check sequence lengths."
+            )
+
+    def __len__(self) -> int:
+        return self.total
+
+    def __getitem__(self, idx: int):
+        if idx < 0:
+            idx += self.total
+        if idx < 0 or idx >= self.total:
+            raise IndexError(idx)
+
+        gi = int(np.searchsorted(self.cumulative, idx, side="right"))
+        previous = int(self.cumulative[gi - 1]) if gi > 0 else 0
+        local = int(idx - previous)
+
+        rows = self.group_rows[gi]
+        dt = self.group_dt[gi]
+        w = self.window_size
+
+        # No future event in the context. BOS is distinct from UNK (0).
+        start = max(0, local-w)
+        input_rows = rows[start:local]
+        target_row = int(rows[local])
+        n = len(input_rows)
+        template_seq = np.full(w, TemplateVocabulary.BOS_ID, dtype=np.int64)
+        semantic_seq = np.zeros((w, self.semantic_embeddings.shape[1]), dtype=np.float32)
+        time_seq = np.zeros(w, dtype=np.float32)
+        if n:
+            template_seq[-n:] = self.template_ids[input_rows]
+            semantic_seq[-n:] = self.semantic_embeddings[input_rows]
+            time_seq[-n:] = dt[start:local]
+
+        target_template = np.int64(self.template_ids[target_row])
+        target_semantic = np.asarray(
+            self.semantic_embeddings[target_row], dtype=np.float32
+        )
+        target_time = np.float32(dt[local])
+
+        sample = (
+            template_seq,
+            semantic_seq,
+            time_seq,
+            target_template,
+            target_semantic,
+            target_time,
+        )
+
+        if self.return_meta:
+            return (*sample, target_row, gi)
+        return sample
+
+
+# ============================================================================
+# 6) MULTI-HEAD ATTENTION-GRU
+# ============================================================================
+
+class AttentionPooling(nn.Module):
+    def __init__(self, hidden_dim: int):
+        super().__init__()
+        self.score = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def forward(self, sequence_states: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # sequence_states: [B,T,H]
+        logits = self.score(sequence_states).squeeze(-1)  # [B,T]
+        weights = torch.softmax(logits, dim=1)
+        context = torch.sum(sequence_states * weights.unsqueeze(-1), dim=1)
+        return context, weights
+
+
+class MultiHeadAttentionGRU(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
+        semantic_dim: int,
+        template_embed_dim: int,
+        time_dim: int,
+        hidden_dim: int,
+        layers: int,
+        dropout: float,
+    ):
+        super().__init__()
+
+        self.template_embedding = nn.Embedding(
+            num_embeddings=vocab_size,
+            embedding_dim=template_embed_dim,
+        )
+        self.time2vec = Time2Vec(time_dim)
+
+        input_dim = template_embed_dim + semantic_dim + time_dim
+
+        self.gru = nn.GRU(
+            input_size=input_dim,
+            hidden_size=hidden_dim,
+            num_layers=layers,
+            batch_first=True,
+            dropout=dropout if layers > 1 else 0.0,
+        )
+
+        self.attention = AttentionPooling(hidden_dim)
+
+        # Combine attention context and final causal hidden state.
+        self.fusion = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+        )
+
+        # Head 1: next template
+        self.template_head = nn.Linear(hidden_dim, vocab_size)
+
+        # Head 2: next semantic MiniLM embedding
+        self.semantic_head = nn.Linear(hidden_dim, semantic_dim)
+
+        # Head 3: next normalized time gap
+        self.time_head = nn.Linear(hidden_dim, 1)
+
+    def forward(
+        self,
+        template_seq: torch.Tensor,
+        semantic_seq: torch.Tensor,
+        time_seq: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+
+        template_vec = self.template_embedding(template_seq.long())
+        time_vec = self.time2vec(time_seq.unsqueeze(-1))
+
+        x = torch.cat([template_vec, semantic_seq, time_vec], dim=-1)
+
+        states, _ = self.gru(x)
+        context, attention_weights = self.attention(states)
+
+        final_state = states[:, -1, :]
+        h = self.fusion(torch.cat([context, final_state], dim=-1))
+
+        template_logits = self.template_head(h)
+
+        semantic_pred = self.semantic_head(h)
+        semantic_pred = nn.functional.normalize(semantic_pred, dim=-1)
+
+        time_pred = self.time_head(h).squeeze(-1)
+
+        return template_logits, semantic_pred, time_pred, attention_weights
+
+
+def multi_head_loss(
+    outputs,
+    target_template: torch.Tensor,
+    target_semantic: torch.Tensor,
+    target_time: torch.Tensor,
+    template_weight: float,
+    semantic_weight: float,
+    time_weight: float,
+    label_smoothing: float,
+) -> Tuple[torch.Tensor, dict]:
+
+    template_logits, semantic_pred, time_pred, _ = outputs
+
+    template_loss = nn.functional.cross_entropy(
+        template_logits,
+        target_template.long(),
+        label_smoothing=label_smoothing,
+    )
+
+    target_semantic = nn.functional.normalize(target_semantic, dim=-1)
+    semantic_loss = (
+        1.0
+        - nn.functional.cosine_similarity(
+            semantic_pred, target_semantic, dim=-1
+        )
+    ).mean()
+
+    time_loss = nn.functional.smooth_l1_loss(
+        time_pred,
+        target_time.float(),
+    )
+
+    total = (
+        template_weight * template_loss
+        + semantic_weight * semantic_loss
+        + time_weight * time_loss
+    )
+
+    return total, {
+        "template": float(template_loss.detach().item()),
+        "semantic": float(semantic_loss.detach().item()),
+        "time": float(time_loss.detach().item()),
+        "total": float(total.detach().item()),
+    }
+
+
+def train_temporal_model(
+    model: nn.Module,
+    train_loader: DataLoader,
+    stop_loader: DataLoader,
+    device: torch.device,
+    epochs: int,
+    patience: int,
+    lr: float,
+    template_weight: float,
+    semantic_weight: float,
+    time_weight: float,
+    label_smoothing: float,
+    weight_decay: float,
+    grad_clip: float,
+) -> dict:
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=lr,
+        weight_decay=weight_decay,
+    )
+
+    best_state = None
+    best_stop = float("inf")
+    wait = 0
+
+    history = {
+        "train_total": [],
+        "train_template": [],
+        "train_semantic": [],
+        "train_time": [],
+        "early_stop_total": [],
+        "early_stop_template": [],
+        "early_stop_semantic": [],
+        "early_stop_time": [],
+    }
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        train_parts = {
+            "total": [],
+            "template": [],
+            "semantic": [],
+            "time": [],
+        }
+
+        for (
+            template_seq,
+            semantic_seq,
+            time_seq,
+            target_template,
+            target_semantic,
+            target_time,
+        ) in train_loader:
+
+            template_seq = template_seq.to(device)
+            semantic_seq = semantic_seq.to(device)
+            time_seq = time_seq.to(device)
+            target_template = target_template.to(device)
+            target_semantic = target_semantic.to(device)
+            target_time = target_time.to(device)
+
+            optimizer.zero_grad(set_to_none=True)
+
+            outputs = model(template_seq, semantic_seq, time_seq)
+            loss, parts = multi_head_loss(
+                outputs,
+                target_template,
+                target_semantic,
+                target_time,
+                template_weight,
+                semantic_weight,
+                time_weight,
+                label_smoothing,
+            )
+
+            loss.backward()
+
+            if grad_clip > 0:
+                nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+
+            optimizer.step()
+
+            for key in train_parts:
+                train_parts[key].append(parts[key])
+
+        model.eval()
+        stop_parts = {
+            "total": [],
+            "template": [],
+            "semantic": [],
+            "time": [],
+        }
+
+        with torch.no_grad():
+            for (
+                template_seq,
+                semantic_seq,
+                time_seq,
+                target_template,
+                target_semantic,
+                target_time,
+            ) in stop_loader:
+
+                template_seq = template_seq.to(device)
+                semantic_seq = semantic_seq.to(device)
+                time_seq = time_seq.to(device)
+                target_template = target_template.to(device)
+                target_semantic = target_semantic.to(device)
+                target_time = target_time.to(device)
+
+                outputs = model(template_seq, semantic_seq, time_seq)
+
+                _, parts = multi_head_loss(
+                    outputs,
+                    target_template,
+                    target_semantic,
+                    target_time,
+                    template_weight,
+                    semantic_weight,
+                    time_weight,
+                    label_smoothing,
+                )
+
+                for key in stop_parts:
+                    stop_parts[key].append(parts[key])
+
+        epoch_train = {
+            key: float(np.mean(values))
+            for key, values in train_parts.items()
+        }
+        epoch_stop = {
+            key: float(np.mean(values))
+            for key, values in stop_parts.items()
+        }
+
+        for key in ["total", "template", "semantic", "time"]:
+            history[f"train_{key}"].append(epoch_train[key])
+            history[f"early_stop_{key}"].append(epoch_stop[key])
+
+        print(
+            f"Epoch {epoch:02d} | "
+            f"train={epoch_train['total']:.5f} "
+            f"(T={epoch_train['template']:.4f}, "
+            f"S={epoch_train['semantic']:.4f}, "
+            f"Time={epoch_train['time']:.4f}) | "
+            f"stop={epoch_stop['total']:.5f}"
+        )
+
+        stop_total = epoch_stop["total"]
+
+        if stop_total < best_stop - 1e-6:
+            best_stop = stop_total
+            best_state = {
+                k: v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+            }
+            wait = 0
+        else:
+            wait += 1
+            if wait >= patience:
+                print(f"Early stopping at epoch {epoch}.")
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    return history
+
+
+# ============================================================================
+# 7) MULTI-COMPONENT EVENT + SEQUENCE ANOMALY SCORING
+# ============================================================================
+
+class RobustComponentCalibrator:
+    """
+    Robustly scales each anomaly component using validation data only.
+
+    z_robust = max(0, (x - median) / robust_scale)
+
+    This is important because template NLL, cosine distance and time error have
+    different numerical ranges.
+    """
+    def __init__(self):
+        self.stats: Dict[str, dict] = {}
+
+    @staticmethod
+    def _fit_one(values: np.ndarray) -> dict:
+        values = np.asarray(values, dtype=np.float64)
+        med = float(np.median(values))
+        mad = float(np.median(np.abs(values - med)))
+        scale = 1.4826 * mad
+
+        if scale < 1e-8:
+            scale = float(np.std(values))
+        if scale < 1e-8:
+            scale = 1.0
+
+        return {
+            "median": med,
+            "mad": mad,
+            "scale": scale,
+        }
+
+    def fit(self, event_df: pd.DataFrame) -> None:
+        for col in [
+            "template_surprise_raw",
+            "semantic_surprise_raw",
+            "time_surprise_raw",
+        ]:
+            self.stats[col] = self._fit_one(event_df[col].to_numpy())
+
+    def transform(self, event_df: pd.DataFrame) -> pd.DataFrame:
+        out = event_df.copy()
+
+        mapping = {
+            "template_surprise_raw": "template_surprise",
+            "semantic_surprise_raw": "semantic_surprise",
+            "time_surprise_raw": "time_surprise",
+        }
+
+        for raw_col, scaled_col in mapping.items():
+            stat = self.stats[raw_col]
+            z = (
+                out[raw_col].astype(float).to_numpy()
+                - stat["median"]
+            ) / (stat["scale"] + 1e-12)
+
+            # Negative surprise relative to calibration center contributes 0.
+            out[scaled_col] = np.maximum(z, 0.0)
+
+        return out
+
+    def to_dict(self) -> dict:
+        return self.stats
+
+
+def score_events_raw(
+    model: nn.Module,
+    dataset: SequenceWindowDataset,
+    df: pd.DataFrame,
+    id_col: str,
+    time_col: str,
+    device: torch.device,
+    batch_size: int,
+) -> pd.DataFrame:
+
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        drop_last=False,
+        num_workers=0,
+    )
+
+    model.eval()
+
+    target_rows: List[int] = []
+    template_scores: List[float] = []
+    semantic_scores: List[float] = []
+    time_scores: List[float] = []
+
+    with torch.no_grad():
+        for (
+            template_seq,
+            semantic_seq,
+            time_seq,
+            target_template,
+            target_semantic,
+            target_time,
+            target_row,
+            _group_index,
+        ) in loader:
+
+            template_seq = template_seq.to(device)
+            semantic_seq = semantic_seq.to(device)
+            time_seq = time_seq.to(device)
+            target_template = target_template.to(device)
+            target_semantic = target_semantic.to(device)
+            target_time = target_time.to(device)
+
+            (
+                template_logits,
+                semantic_pred,
+                time_pred,
+                _attention,
+            ) = model(template_seq, semantic_seq, time_seq)
+
+            template_nll = nn.functional.cross_entropy(
+                template_logits,
+                target_template.long(),
+                reduction="none",
+            )
+
+            target_semantic_norm = nn.functional.normalize(
+                target_semantic, dim=-1
+            )
+            semantic_distance = (
+                1.0
+                - nn.functional.cosine_similarity(
+                    semantic_pred,
+                    target_semantic_norm,
+                    dim=-1,
+                )
+            )
+
+            # Absolute error is easier to interpret as an anomaly signal than
+            # the scalar Huber training loss.
+            time_error = torch.abs(
+                time_pred - target_time.float()
+            )
+
+            target_rows.extend(
+                target_row.cpu().numpy().astype(int).tolist()
+            )
+            template_scores.extend(
+                template_nll.cpu().numpy().astype(float).tolist()
+            )
+            semantic_scores.extend(
+                semantic_distance.cpu().numpy().astype(float).tolist()
+            )
+            time_scores.extend(
+                time_error.cpu().numpy().astype(float).tolist()
+            )
+
+    meta = df.loc[target_rows, [id_col, time_col]].copy()
+    meta = (
+        meta.reset_index()
+        .rename(columns={
+            "index": "row_index",
+            id_col: "Node_block_id",
+        })
+    )
+
+    meta["template_surprise_raw"] = template_scores
+    meta["semantic_surprise_raw"] = semantic_scores
+    meta["time_surprise_raw"] = time_scores
+
+    return meta
+
+
+def combine_event_scores(
+    raw_event_scores: pd.DataFrame,
+    calibrator: RobustComponentCalibrator,
+    template_weight: float,
+    semantic_weight: float,
+    time_weight: float,
+) -> pd.DataFrame:
+
+    out = calibrator.transform(raw_event_scores)
+
+    weight_sum = template_weight + semantic_weight + time_weight
+    if weight_sum <= 0:
+        raise ValueError("Anomaly score weights must sum to > 0.")
+
+    wt = template_weight / weight_sum
+    ws = semantic_weight / weight_sum
+    wtime = time_weight / weight_sum
+
+    out["event_score"] = (
+        wt * out["template_surprise"]
+        + ws * out["semantic_surprise"]
+        + wtime * out["time_surprise"]
+    )
+
+    return out
+
+
+def unit_vector(v: np.ndarray) -> np.ndarray:
+    v = np.asarray(v, dtype=np.float32)
+    return v / (np.linalg.norm(v) + 1e-12)
+
+
+def sequence_centroid(emb: np.ndarray) -> np.ndarray:
+    return unit_vector(np.asarray(emb, dtype=np.float32).mean(axis=0))
+
+
+def topk_mean(values: np.ndarray, fraction: float) -> float:
+    if len(values) == 0:
+        return 0.0
+    k = max(1, int(math.ceil(len(values) * fraction)))
+    return float(np.mean(np.sort(values)[-k:]))
+
+
+def build_sequence_table(
+    df: pd.DataFrame,
+    embeddings: np.ndarray,
+    event_scores: pd.DataFrame,
+    id_col: str,
+    message_col: str,
+    time_col: str,
+    label_col: Optional[str],
+    topk_fraction: float,
+) -> pd.DataFrame:
+
+    event_maps: Dict[str, Dict[str, List[float]]] = {}
+
+    score_cols = [
+        "event_score",
+        "template_surprise",
+        "semantic_surprise",
+        "time_surprise",
+    ]
+
+    if len(event_scores):
+        tmp = event_scores.copy()
+        tmp["Node_block_id"] = tmp["Node_block_id"].astype(str)
+
+        for score_col in score_cols:
+            if score_col in tmp.columns:
+                event_maps[score_col] = (
+                    tmp.groupby("Node_block_id")[score_col]
+                    .apply(list)
+                    .to_dict()
+                )
+
+    rows = []
+
+    for block_id, g in df.groupby(id_col, sort=False):
+        g = g.sort_values("EventOrder", kind="mergesort")
+        bid = str(block_id)
+        idx = g.index.to_numpy(dtype=np.int64)
+
+        centroid = sequence_centroid(
+            np.asarray(embeddings[idx])
+        )
+
+        combined_scores = np.asarray(
+            event_maps.get("event_score", {}).get(bid, []),
+            dtype=np.float32,
+        )
+
+        # Per-sequence template distribution.
+        template_counts = (
+            g[message_col]
+            .astype(str)
+            .value_counts(normalize=True)
+            .to_dict()
+        )
+
+        # Per-sequence temporal distribution summary using log(1 + delta_t).
+        ts_seconds = (
+            pd.to_datetime(g[time_col], errors="coerce")
+            .astype("int64")
+            .to_numpy(dtype=np.float64)
+            / 1e9
+        )
+        if len(ts_seconds) > 1:
+            dt = np.diff(ts_seconds)
+            dt = np.maximum(dt, 0.0)
+            dt_log = np.log1p(dt)
+            time_profile = np.quantile(
+                dt_log,
+                [0.10, 0.25, 0.50, 0.75, 0.90],
+            ).astype(np.float32)
+        else:
+            time_profile = np.zeros(5, dtype=np.float32)
+
+        row = {
+            "Node_block_id": bid,
+            "start_time": g[time_col].min(),
+            "end_time": g[time_col].max(),
+            "start_order": int(g.EventOrder.min()),
+            "end_order": int(g.EventOrder.max()),
+            "scored_events": int(len(combined_scores)),
+            "n_events": int(len(g)),
+            "anomaly_score": topk_mean(
+                combined_scores, topk_fraction
+            ),
+            "centroid": centroid,
+            "template_profile": template_counts,
+            "time_profile": time_profile,
+        }
+
+        for score_col, output_col in [
+            ("template_surprise", "template_score"),
+            ("semantic_surprise", "semantic_score"),
+            ("time_surprise", "time_score"),
+        ]:
+            vals = np.asarray(
+                event_maps.get(score_col, {}).get(bid, []),
+                dtype=np.float32,
+            )
+            row[output_col] = topk_mean(vals, topk_fraction)
+
+        if len(combined_scores) != len(g):
+            raise RuntimeError(f"Missing event scores for {bid}: {len(combined_scores)}/{len(g)}")
+        binary = sequence_binary_label(g, label_col)
+        if binary is not None:
+            row["binary_label"] = int(binary)
+
+        rows.append(row)
+
+    out = (
+        pd.DataFrame(rows)
+        .sort_values(["end_order", "start_order", "Node_block_id"], kind="mergesort")
+        .reset_index(drop=True)
+    )
+    out["original_position"] = np.arange(len(out), dtype=int)
+
+    return out
+
+
+def calibrate_anomaly_threshold(
+    sequence_scores: np.ndarray,
+    method: str,
+    quantile: float,
+    mad_k: float,
+) -> Tuple[float, dict]:
+
+    scores = np.asarray(sequence_scores, dtype=np.float64)
+    method = str(method).strip().lower()
+
+    med = float(np.median(scores))
+    mad = float(np.median(np.abs(scores - med)))
+    robust_scale = 1.4826 * mad
+
+    if robust_scale < 1e-8:
+        robust_scale = float(np.std(scores))
+    if robust_scale < 1e-8:
+        robust_scale = 1.0
+
+    if method == "mad":
+        threshold = med + mad_k * robust_scale
+    elif method == "quantile":
+        threshold = float(np.quantile(scores, quantile))
+    else:
+        raise ValueError(
+            "anomaly.threshold_method must be 'mad' or 'quantile'."
+        )
+
+    return float(threshold), {
+        "method": method,
+        "median": med,
+        "mad": mad,
+        "robust_scale": robust_scale,
+        "mad_k": float(mad_k),
+        "quantile": float(quantile),
+        "threshold": float(threshold),
+    }
+
+
+def label_diagnostic_summary(
+    seq_df: pd.DataFrame,
+    threshold: float,
+) -> Optional[dict]:
+    """
+    LABELS ARE USED HERE ONLY FOR DIAGNOSTIC REPORTING.
+    They do not influence training, component scaling or threshold calibration.
+    """
+    if "binary_label" not in seq_df.columns:
+        return None
+
+    result = {}
+
+    for label_value, label_name in [
+        (0, "class_0"),
+        (1, "class_1"),
+    ]:
+        values = seq_df.loc[
+            seq_df["binary_label"] == label_value,
+            "anomaly_score",
+        ].to_numpy(dtype=float)
+
+        if len(values) == 0:
+            continue
+
+        result[label_name] = {
+            "count": int(len(values)),
+            "mean": float(np.mean(values)),
+            "median": float(np.median(values)),
+            "p75": float(np.quantile(values, 0.75)),
+            "p90": float(np.quantile(values, 0.90)),
+            "p95": float(np.quantile(values, 0.95)),
+            "p99": float(np.quantile(values, 0.99)),
+            "fraction_above_threshold": float(
+                np.mean(values > threshold)
+            ),
+        }
+
+    result["threshold"] = float(threshold)
+    return result
+
+
+# ============================================================================
+# 8) VALIDATION-ONLY THRESHOLD CALIBRATION
+# ============================================================================
+
+def cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
+    return float(1.0 - np.dot(unit_vector(a), unit_vector(b)))
+
+
+def recent_coherence(centroids: np.ndarray) -> float:
+    if len(centroids) <= 1:
+        return 1.0
+    c = sequence_centroid(centroids)
+    sims = np.asarray(centroids) @ c
+    return float(np.clip(np.mean(sims), -1.0, 1.0))
+
+
+def choose_effective_drift_windows(
+    n_val_sequences: int,
+    requested_reference: int,
+    requested_recent: int,
+) -> Tuple[int, int]:
+    if n_val_sequences < 8:
+        raise ValueError(
+            "Validation split has too few sequences for drift calibration; need at least 8."
+        )
+
+    recent = min(requested_recent, max(2, n_val_sequences // 5))
+    reference = min(requested_reference, max(3, n_val_sequences - recent - 1))
+
+    while reference + recent >= n_val_sequences and reference > 3:
+        reference -= 1
+    while reference + recent >= n_val_sequences and recent > 2:
+        recent -= 1
+
+    if reference + recent >= n_val_sequences:
+        raise ValueError(
+            "Could not select valid drift windows from validation split."
+        )
+    return int(reference), int(recent)
+
+
+def aggregate_template_profiles(
+    profiles: Sequence[dict],
+) -> Dict[str, float]:
+    """
+    Equal-sequence-weight average of per-sequence template distributions.
+    This prevents one very long Node_block_id from dominating the window.
+    """
+    if len(profiles) == 0:
+        return {}
+
+    accum: Dict[str, float] = {}
+    for profile in profiles:
+        if not isinstance(profile, dict):
+            continue
+        for key, value in profile.items():
+            accum[str(key)] = accum.get(str(key), 0.0) + float(value)
+
+    denom = float(max(len(profiles), 1))
+    out = {k: v / denom for k, v in accum.items()}
+
+    total = sum(out.values())
+    if total > 0:
+        out = {k: v / total for k, v in out.items()}
+    return out
+
+
+def blend_template_profiles(
+    reference: Dict[str, float],
+    recent: Dict[str, float],
+    alpha: float,
+) -> Dict[str, float]:
+    keys = set(reference) | set(recent)
+    blended = {
+        k: (1.0 - alpha) * float(reference.get(k, 0.0))
+        + alpha * float(recent.get(k, 0.0))
+        for k in keys
+    }
+    total = sum(blended.values())
+    if total > 0:
+        blended = {k: v / total for k, v in blended.items()}
+    return blended
+
+
+def jensen_shannon_template_distance(
+    p: Dict[str, float],
+    q: Dict[str, float],
+) -> float:
+    """
+    Jensen-Shannon divergence with log base 2.
+    For probability distributions this lies in [0, 1].
+    """
+    keys = sorted(set(p) | set(q))
+    if not keys:
+        return 0.0
+
+    pv = np.asarray([float(p.get(k, 0.0)) for k in keys], dtype=np.float64)
+    qv = np.asarray([float(q.get(k, 0.0)) for k in keys], dtype=np.float64)
+
+    pv = pv / max(pv.sum(), 1e-12)
+    qv = qv / max(qv.sum(), 1e-12)
+    m = 0.5 * (pv + qv)
+
+    def _kl(a: np.ndarray, b: np.ndarray) -> float:
+        mask = a > 0
+        return float(
+            np.sum(a[mask] * np.log2(a[mask] / np.maximum(b[mask], 1e-12)))
+        )
+
+    js = 0.5 * _kl(pv, m) + 0.5 * _kl(qv, m)
+    return float(np.clip(js, 0.0, 1.0))
+
+
+def aggregate_time_profiles(
+    profiles: Sequence[np.ndarray],
+) -> np.ndarray:
+    if len(profiles) == 0:
+        return np.zeros(5, dtype=np.float32)
+
+    arr = np.stack(
+        [np.asarray(p, dtype=np.float32) for p in profiles]
+    )
+    return np.mean(arr, axis=0).astype(np.float32)
+
+
+def temporal_profile_distance(
+    reference: np.ndarray,
+    recent: np.ndarray,
+) -> float:
+    """
+    Symmetric normalized L1 distance between temporal quantile profiles.
+    Each component is in [0,1], so the mean is also in [0,1].
+    """
+    a = np.asarray(reference, dtype=np.float64)
+    b = np.asarray(recent, dtype=np.float64)
+    denom = np.abs(a) + np.abs(b) + 1e-8
+    d = np.abs(a - b) / denom
+    return float(np.clip(np.mean(d), 0.0, 1.0))
+
+
+def multi_signal_drift_components(
+    reference_centroids: np.ndarray,
+    recent_centroids: np.ndarray,
+    reference_template: Dict[str, float],
+    recent_template: Dict[str, float],
+    reference_time: np.ndarray,
+    recent_time: np.ndarray,
+    semantic_weight: float,
+    template_weight: float,
+    time_weight: float,
+) -> Tuple[float, float, float, float]:
+    """
+    Composite drift score:
+        semantic centroid shift
+      + template-distribution JS divergence
+      + temporal quantile-distribution shift
+
+    All components are normalized to approximately [0,1].
+    """
+    # cosine distance is [0,2]; divide by 2 for a [0,1] component.
+    semantic = float(
+        np.clip(
+            cosine_distance(
+                sequence_centroid(reference_centroids),
+                sequence_centroid(recent_centroids),
+            ) / 2.0,
+            0.0,
+            1.0,
+        )
+    )
+
+    template = jensen_shannon_template_distance(
+        reference_template,
+        recent_template,
+    )
+
+    time = temporal_profile_distance(
+        reference_time,
+        recent_time,
+    )
+
+    weight_sum = semantic_weight + template_weight + time_weight
+    if weight_sum <= 0:
+        raise ValueError("Drift score weights must sum to > 0.")
+
+    ws = semantic_weight / weight_sum
+    wt = template_weight / weight_sum
+    wtime = time_weight / weight_sum
+
+    composite = (
+        ws * semantic
+        + wt * template
+        + wtime * time
+    )
+
+    return (
+        float(composite),
+        float(semantic),
+        float(template),
+        float(time),
+    )
+
+
+def rolling_drift_scores(
+    seq_df: pd.DataFrame,
+    reference_window: int,
+    recent_window: int,
+    semantic_weight: float,
+    template_weight: float,
+    time_weight: float,
+) -> np.ndarray:
+    cents = np.stack(seq_df["centroid"].to_numpy())
+    templates = seq_df["template_profile"].tolist()
+    times = seq_df["time_profile"].tolist()
+
+    scores = []
+
+    for i in range(reference_window + recent_window, len(seq_df) + 1):
+        ref_start = i - reference_window - recent_window
+        ref_end = i - recent_window
+        rec_start = ref_end
+        rec_end = i
+
+        ref_c = cents[ref_start:ref_end]
+        rec_c = cents[rec_start:rec_end]
+
+        ref_template = aggregate_template_profiles(
+            templates[ref_start:ref_end]
+        )
+        rec_template = aggregate_template_profiles(
+            templates[rec_start:rec_end]
+        )
+
+        ref_time = aggregate_time_profiles(
+            times[ref_start:ref_end]
+        )
+        rec_time = aggregate_time_profiles(
+            times[rec_start:rec_end]
+        )
+
+        score, _, _, _ = multi_signal_drift_components(
+            ref_c,
+            rec_c,
+            ref_template,
+            rec_template,
+            ref_time,
+            rec_time,
+            semantic_weight,
+            template_weight,
+            time_weight,
+        )
+        scores.append(score)
+
+    return np.asarray(scores, dtype=np.float32)
+
+
+def rolling_drift_component_scores(
+    seq_df: pd.DataFrame,
+    reference_window: int,
+    recent_window: int,
+    semantic_weight: float,
+    template_weight: float,
+    time_weight: float,
+) -> pd.DataFrame:
+    """
+    Return composite + per-component drift scores for calibration.
+    Used only on NORMAL validation sequences.
+    """
+    cents = np.stack(seq_df["centroid"].to_numpy())
+    templates = seq_df["template_profile"].tolist()
+    times = seq_df["time_profile"].tolist()
+
+    rows = []
+
+    for i in range(reference_window + recent_window, len(seq_df) + 1):
+        ref_start = i - reference_window - recent_window
+        ref_end = i - recent_window
+        rec_start = ref_end
+        rec_end = i
+
+        ref_c = cents[ref_start:ref_end]
+        rec_c = cents[rec_start:rec_end]
+
+        ref_template = aggregate_template_profiles(
+            templates[ref_start:ref_end]
+        )
+        rec_template = aggregate_template_profiles(
+            templates[rec_start:rec_end]
+        )
+
+        ref_time = aggregate_time_profiles(
+            times[ref_start:ref_end]
+        )
+        rec_time = aggregate_time_profiles(
+            times[rec_start:rec_end]
+        )
+
+        composite, semantic, template, time_shift = (
+            multi_signal_drift_components(
+                ref_c,
+                rec_c,
+                ref_template,
+                rec_template,
+                ref_time,
+                rec_time,
+                semantic_weight,
+                template_weight,
+                time_weight,
+            )
+        )
+
+        rows.append(
+            {
+                "composite": composite,
+                "semantic": semantic,
+                "template": template,
+                "time": time_shift,
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+# ============================================================================
+# 9) CONTROLLED DRIFT SCENARIO CONSTRUCTION FROM SAME test.pkl
+# ============================================================================
+
+def classify_scenario(
+    scenario_df: pd.DataFrame,
+    anomaly_threshold: float,
+    critical_anomaly_threshold: float,
+    drift_threshold: float,
+    semantic_drift_threshold: float,
+    template_drift_threshold: float,
+    time_drift_threshold: float,
+    min_component_agreement: int,
+    reference_window: int,
+    recent_window: int,
+    persistence: int,
+    min_coherence: float,
+    semantic_weight: float,
+    template_weight: float,
+    time_weight: float,
+    online_adapt: bool,
+    adapt_alpha: float,
+    enable_drift: bool = True,
+) -> pd.DataFrame:
+    """
+    Stable causal decision logic.
+
+    Experiment A:
+        enable_drift=False
+        anomaly_score > anomaly_threshold -> ANOMALY
+        otherwise -> NORMAL
+
+    Experiments B/C:
+        anomaly_score > critical_anomaly_threshold -> ANOMALY
+            (drift is not allowed to override extreme anomalies)
+
+        Otherwise, persistent/coherent multi-signal drift can produce DRIFT.
+
+        If there is no confirmed drift:
+            anomaly_score > anomaly_threshold -> ANOMALY
+            else -> NORMAL
+
+    The model is frozen, but anomaly scores are computed per scenario, allowing
+    drift reasoning only where concept drift is actually evaluated.
+    """
+    out = (
+        scenario_df
+        .sort_values("scenario_position", kind="mergesort")
+        .reset_index(drop=True)
+        .copy()
+    )
+
+    # Only these feature columns are accessible to the decision loop.
+    features = out[["anomaly_score", "centroid", "template_profile", "time_profile"]]
+    cents = np.stack(features["centroid"].to_numpy())
+    template_profiles = features["template_profile"].tolist()
+    time_profiles = features["time_profile"].tolist()
+
+    preds: List[str] = []
+    drift_scores: List[float] = []
+    semantic_scores: List[float] = []
+    template_scores: List[float] = []
+    time_scores: List[float] = []
+    coherences: List[float] = []
+    votes_list: List[int] = []
+    component_agreement_list: List[int] = []
+
+    anomaly_scores = features["anomaly_score"].to_numpy(dtype=float)
+    safe = anomaly_scores <= critical_anomaly_threshold
+    drift_votes = 0
+
+    adaptive_semantic_reference: Optional[np.ndarray] = None
+    adaptive_template_reference: Optional[Dict[str, float]] = None
+    adaptive_time_reference: Optional[np.ndarray] = None
+
+    for i in range(len(out)):
+        a_score = float(anomaly_scores[i])
+
+        # --------------------------------------------------------------
+        # Experiment A: pure binary anomaly benchmark.
+        # --------------------------------------------------------------
+        if not enable_drift:
+            pred = (
+                "ANOMALY"
+                if a_score > anomaly_threshold
+                else "NORMAL"
+            )
+            preds.append(pred)
+            drift_scores.append(0.0)
+            semantic_scores.append(0.0)
+            template_scores.append(0.0)
+            time_scores.append(0.0)
+            coherences.append(1.0)
+            votes_list.append(0)
+            component_agreement_list.append(0)
+            continue
+
+        # --------------------------------------------------------------
+        # B/C: critical anomalies are protected from drift override.
+        # --------------------------------------------------------------
+        if a_score > critical_anomaly_threshold:
+            pred = "ANOMALY"
+            drift_votes = 0
+
+            preds.append(pred)
+            drift_scores.append(0.0)
+            semantic_scores.append(0.0)
+            template_scores.append(0.0)
+            time_scores.append(0.0)
+            coherences.append(1.0)
+            votes_list.append(0)
+            component_agreement_list.append(0)
+            continue
+
+        min_history_index = reference_window + recent_window - 1
+
+        if i < min_history_index:
+            composite = 0.0
+            semantic = 0.0
+            template = 0.0
+            time_shift = 0.0
+            coh = 1.0
+            drift_votes = 0
+            component_votes = 0
+
+            pred = (
+                "ANOMALY"
+                if a_score > anomaly_threshold
+                else "NORMAL"
+            )
+        else:
+            rec_end = i + 1
+            rec_start = rec_end - recent_window
+            ref_end = rec_start
+            ref_start = ref_end - reference_window
+
+            ref_idx = np.arange(ref_start, ref_end)
+            rec_idx = np.arange(rec_start, rec_end)
+            ref_idx = ref_idx[safe[ref_idx]]
+            rec_idx = rec_idx[safe[rec_idx]]
+            if len(ref_idx) < 2 or len(rec_idx) < 2:
+                preds.append("ANOMALY" if a_score > anomaly_threshold else "NORMAL")
+                drift_scores.append(0.0); semantic_scores.append(0.0); template_scores.append(0.0)
+                time_scores.append(0.0); coherences.append(0.0); votes_list.append(0); component_agreement_list.append(0)
+                drift_votes = 0
+                continue
+            ref_cents = cents[ref_idx]
+            rec_cents = cents[rec_idx]
+
+            recent_semantic = sequence_centroid(rec_cents)
+            recent_template = aggregate_template_profiles(
+                [template_profiles[j] for j in rec_idx]
+            )
+            recent_time = aggregate_time_profiles(
+                [time_profiles[j] for j in rec_idx]
+            )
+
+            if adaptive_semantic_reference is None:
+                reference_semantic = sequence_centroid(ref_cents)
+                reference_template = aggregate_template_profiles(
+                    [template_profiles[j] for j in ref_idx]
+                )
+                reference_time = aggregate_time_profiles(
+                    [time_profiles[j] for j in ref_idx]
+                )
+            else:
+                reference_semantic = adaptive_semantic_reference
+                reference_template = adaptive_template_reference or {}
+                reference_time = (
+                    adaptive_time_reference
+                    if adaptive_time_reference is not None
+                    else np.zeros(5, dtype=np.float32)
+                )
+
+            (
+                composite,
+                semantic,
+                template,
+                time_shift,
+            ) = multi_signal_drift_components(
+                np.expand_dims(reference_semantic, axis=0),
+                np.expand_dims(recent_semantic, axis=0),
+                reference_template,
+                recent_template,
+                reference_time,
+                recent_time,
+                semantic_weight,
+                template_weight,
+                time_weight,
+            )
+
+            coh = recent_coherence(rec_cents)
+
+            component_votes = int(
+                semantic > semantic_drift_threshold
+            ) + int(
+                template > template_drift_threshold
+            ) + int(
+                time_shift > time_drift_threshold
+            )
+
+            vote = (
+                composite > drift_threshold
+                and component_votes >= min_component_agreement
+                and coh >= min_coherence
+            )
+
+            drift_votes = (
+                drift_votes + 1
+                if vote
+                else 0
+            )
+
+            confirmed = drift_votes >= persistence
+
+            if confirmed:
+                pred = "DRIFT"
+
+                if online_adapt:
+                    if adaptive_semantic_reference is None:
+                        adaptive_semantic_reference = reference_semantic.copy()
+                        adaptive_template_reference = dict(reference_template)
+                        adaptive_time_reference = np.asarray(
+                            reference_time,
+                            dtype=np.float32,
+                        ).copy()
+
+                    adaptive_semantic_reference = unit_vector(
+                        (1.0 - adapt_alpha)
+                        * adaptive_semantic_reference
+                        + adapt_alpha
+                        * recent_semantic
+                    )
+
+                    adaptive_template_reference = blend_template_profiles(
+                        adaptive_template_reference or {},
+                        recent_template,
+                        adapt_alpha,
+                    )
+
+                    adaptive_time_reference = (
+                        (1.0 - adapt_alpha)
+                        * np.asarray(
+                            adaptive_time_reference,
+                            dtype=np.float32,
+                        )
+                        + adapt_alpha
+                        * np.asarray(
+                            recent_time,
+                            dtype=np.float32,
+                        )
+                    )
+
+            elif a_score > anomaly_threshold:
+                pred = "ANOMALY"
+            else:
+                pred = "NORMAL"
+
+        preds.append(pred)
+        drift_scores.append(float(composite))
+        semantic_scores.append(float(semantic))
+        template_scores.append(float(template))
+        time_scores.append(float(time_shift))
+        coherences.append(float(coh))
+        votes_list.append(int(drift_votes))
+        component_agreement_list.append(int(component_votes))
+
+    out["drift_score"] = drift_scores
+    out["drift_semantic_score"] = semantic_scores
+    out["drift_template_score"] = template_scores
+    out["drift_time_score"] = time_scores
+    out["coherence"] = coherences
+    out["drift_persistence_votes"] = votes_list
+    out["drift_component_agreement"] = component_agreement_list
+    out["prediction"] = preds
+
+    # Baseline-compatible binary mapping:
+    # NORMAL + DRIFT -> 0, ANOMALY -> 1.
+    out["binary_prediction"] = (
+        out["prediction"] == "ANOMALY"
+    ).astype(int)
+
+    return out
+
+
+# ============================================================================
+# 11) METRICS
+# ============================================================================
+
+def standard_binary_metrics(df: pd.DataFrame) -> Optional[dict]:
+    """
+    Binary anomaly metrics retained for comparison with previous baselines.
+
+    Class 0 = legitimate non-anomalous behavior (NORMAL + DRIFT)
+    Class 1 = ANOMALY
+
+    Retained only:
+      precision, recall and F1-score for Class 0 and Class 1. Counts are in the preflight audit.
+    """
+    if "binary_label" not in df.columns:
+        return None
+
+    y_true = df["binary_label"].astype(int).to_numpy()
+    y_pred = df["binary_prediction"].astype(int).to_numpy()
+
+    report = classification_report(
+        y_true,
+        y_pred,
+        labels=[0, 1],
+        target_names=["Class 0", "Class 1"],
+        output_dict=True,
+        zero_division=0,
+    )
+
+    return {
+        "Class 0": {
+            "precision": float(report["Class 0"]["precision"]),
+            "recall": float(report["Class 0"]["recall"]),
+            "f1-score": float(report["Class 0"]["f1-score"]),
+        },
+        "Class 1": {
+            "precision": float(report["Class 1"]["precision"]),
+            "recall": float(report["Class 1"]["recall"]),
+            "f1-score": float(report["Class 1"]["f1-score"]),
+        },
+    }
+
+
+def printable_binary_report(df: pd.DataFrame) -> Optional[str]:
+    report = standard_binary_metrics(df)
+    if report is None:
+        return None
+
+    lines = [
+        "              precision    recall  f1-score",
+        "",
+    ]
+
+    for cls in ["Class 0", "Class 1"]:
+        m = report[cls]
+        lines.append(
+            f"{cls:>12} "
+            f"{m['precision']:10.4f} "
+            f"{m['recall']:9.4f} "
+            f"{m['f1-score']:9.4f}"
+        )
+
+    return "\n".join(lines)
+
+
+def drift_specific_metrics(df: pd.DataFrame) -> Optional[dict]:
+    """
+    Timing-oriented drift metrics for controlled drift experiments B/C.
+
+    Precision/Recall/F1 for DRIFT are already contained in the three-class
+    classification report, so this function focuses only on detection timing.
+    """
+    if "scenario_label" not in df.columns or "DRIFT" not in set(df["scenario_label"]):
+        return None
+
+    gt_drift = df["scenario_label"] == "DRIFT"
+    drift_positions = df.loc[gt_drift, "scenario_position"].astype(int).tolist()
+    if not drift_positions:
+        return None
+
+    start, end = min(drift_positions), max(drift_positions)
+
+    pred_positions = df.loc[
+        (df["prediction"] == "DRIFT")
+        & (df["scenario_position"] >= start)
+        & (df["scenario_position"] <= end),
+        "scenario_position",
+    ].astype(int).tolist()
+
+    delay = int(min(pred_positions) - start) if pred_positions else None
+
+    return {
+        "ground_truth_drift_start": int(start),
+        "ground_truth_drift_end": int(end),
+        "drift_detection_delay_sequences": delay,
+        "missed_drift": bool(delay is None),
+    }
+
+
+
+
+def drift_event_metrics(
+    df: pd.DataFrame,
+) -> Optional[dict]:
+    """
+    Primary concept-drift event metrics.
+
+    Retained only:
+      - drift detected
+      - missed drift
+      - detection delay
+      - false drift alarms before the true change
+      - false drift alarms per 1,000 pre-change sequences
+    """
+    if (
+        "scenario_label" not in df.columns
+        or "scenario_position" not in df.columns
+    ):
+        return None
+
+    labels = df["scenario_label"].astype(str).str.upper()
+    if "DRIFT" not in set(labels):
+        return None
+
+    gt_positions = (
+        df.loc[labels == "DRIFT", "scenario_position"]
+        .astype(int)
+        .tolist()
+    )
+    if not gt_positions:
+        return None
+
+    drift_start = int(df["drift_start_position"].iloc[0])
+    drift_end = int(df["drift_end_position"].iloc[0])
+
+    pred_positions = (
+        df.loc[
+            df["prediction"]
+            .astype(str)
+            .str.upper()
+            .eq("DRIFT"),
+            "scenario_position",
+        ]
+        .astype(int)
+        .tolist()
+    )
+
+    valid_detections = [
+        p for p in pred_positions
+        if drift_start <= p <= drift_end
+    ]
+
+    detected = len(valid_detections) > 0
+    first_detection = (
+        int(min(valid_detections))
+        if detected
+        else None
+    )
+    delay = (
+        int(first_detection - drift_start)
+        if first_detection is not None
+        else None
+    )
+
+    pre_change = df[
+        df["scenario_position"].astype(int) < drift_start
+    ]
+
+    false_alarms = int(
+        pre_change["prediction"]
+        .astype(str)
+        .str.upper()
+        .eq("DRIFT")
+        .sum()
+    )
+
+    n_pre_change = int(len(pre_change))
+
+    false_alarm_rate_per_1000 = (
+        1000.0 * false_alarms / n_pre_change
+        if n_pre_change > 0
+        else None
+    )
+
+    return {
+        "drift_detected": bool(detected),
+        "missed_drift": bool(not detected),
+        "detection_delay_sequences": delay,
+        "normalized_detection_delay": delay / (drift_end-drift_start+1) if delay is not None else None,
+        "drift_start_position": drift_start,
+        "drift_end_position": drift_end,
+        "false_drift_alarms_before_change": false_alarms,
+        "pre_change_sequences": n_pre_change,
+        "false_drift_alarms_per_1000_pre_change_sequences": false_alarm_rate_per_1000,
+    }
+
+
+def post_change_binary_metrics(df):
+    if "scenario_label" not in df or not df.scenario_label.eq("DRIFT").any():
+        return None
+    end = int(df["drift_end_position"].iloc[0])
+    post = df[(df.scenario_position > end) & (df.binary_label == 0)]
+    n = len(post)
+    return {"post_change_normal_support": n,
+            "post_change_false_anomaly_rate": float(post.binary_prediction.mean()) if n else None,
+            "post_change_binary_normal_rate": float(1-post.binary_prediction.mean()) if n else None}
+
+
+def drift_event_metrics_for_tuning(df):
+    m = drift_event_metrics(df)
+    if m is None:
+        raise ValueError("Missing validation drift interval")
+    return {"detected": int(m["drift_detected"]),
+            "delay": m["detection_delay_sequences"] if m["drift_detected"] else 10**9,
+            "normalized_delay": m["normalized_detection_delay"] if m["drift_detected"] else 1.0,
+            "false_alarms_per_1000": m["false_drift_alarms_per_1000_pre_change_sequences"] if m["pre_change_sequences"] else 1000.0}
+
+
+def tune_drift_hyperparameters(
+    calibration_components: pd.DataFrame,
+    dev_scenarios: Dict[str, pd.DataFrame],
+    anomaly_threshold: float,
+    critical_anomaly_threshold: float,
+    reference_window: int,
+    recent_window: int,
+    semantic_weight: float,
+    template_weight: float,
+    time_weight: float,
+    combined_quantiles: Sequence[float],
+    component_quantiles: Sequence[float],
+    component_agreements: Sequence[int],
+    coherences: Sequence[float],
+    persistences: Sequence[int],
+) -> Tuple[dict, pd.DataFrame]:
+    """Validation only: maximize detected events, then minimize pre-change
+    false DRIFT decisions per 1000, then normalized delay. Tune non-adaptive
+    once; reuse locked parameters in both variants."""
+    rows = []
+
+    for (
+        combined_q,
+        component_q,
+        agreement,
+        coherence,
+        persistence,
+    ) in itertools.product(
+        combined_quantiles,
+        component_quantiles,
+        component_agreements,
+        coherences,
+        persistences,
+    ):
+        drift_threshold = float(
+            np.quantile(
+                calibration_components["composite"].to_numpy(),
+                combined_q,
+            )
+        )
+        semantic_threshold = float(
+            np.quantile(
+                calibration_components["semantic"].to_numpy(),
+                component_q,
+            )
+        )
+        template_threshold = float(
+            np.quantile(
+                calibration_components["template"].to_numpy(),
+                component_q,
+            )
+        )
+        time_threshold = float(
+            np.quantile(
+                calibration_components["time"].to_numpy(),
+                component_q,
+            )
+        )
+
+        scenario_metrics = {}
+
+        for scenario_key in ["B", "C"]:
+            pred_df = classify_scenario(
+                dev_scenarios[scenario_key],
+                anomaly_threshold,
+                critical_anomaly_threshold,
+                drift_threshold,
+                semantic_threshold,
+                template_threshold,
+                time_threshold,
+                agreement,
+                reference_window,
+                recent_window,
+                persistence,
+                coherence,
+                semantic_weight,
+                template_weight,
+                time_weight,
+                online_adapt=False,
+                adapt_alpha=0.0,
+                enable_drift=True,
+            )
+            scenario_metrics[scenario_key] = (
+                drift_event_metrics_for_tuning(pred_df)
+            )
+
+        row = {
+            "combined_quantile": float(combined_q),
+            "component_quantile": float(component_q),
+            "min_component_agreement": int(agreement),
+            "min_coherence": float(coherence),
+            "persistence": int(persistence),
+            "detected_events": sum(m["detected"] for m in scenario_metrics.values()),
+            "mean_false_alarms_per_1000": float(np.mean([m["false_alarms_per_1000"] for m in scenario_metrics.values()])),
+            "mean_normalized_delay": float(np.mean([m["normalized_delay"] for m in scenario_metrics.values()])),
+            "B_delay": scenario_metrics["B"]["delay"],
+            "C_delay": scenario_metrics["C"]["delay"],
+            "drift_threshold": drift_threshold,
+            "semantic_threshold": semantic_threshold,
+            "template_threshold": template_threshold,
+            "time_threshold": time_threshold,
+        }
+        rows.append(row)
+
+    table = pd.DataFrame(rows)
+
+    if len(table) == 0:
+        raise ValueError("Drift tuning grid produced no candidates.")
+
+    # Event success first; pre-change false decisions and normalized delay break ties.
+    ranked = table.sort_values(
+        by=[
+            "detected_events",
+            "mean_false_alarms_per_1000",
+            "mean_normalized_delay",
+            "combined_quantile",
+            "component_quantile",
+        ],
+        ascending=[False, True, True, True, True],
+        kind="mergesort",
+    ).reset_index(drop=True)
+
+    best = ranked.iloc[0].to_dict()
+    return best, ranked
+
+
+# ============================================================================
+# 12) SAVE HELPERS
+# ============================================================================
+
+def dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    internal_cols = [
+        "centroid",
+        "template_profile",
+        "time_profile",
+    ]
+    drop_cols = [c for c in internal_cols if c in out.columns]
+    if drop_cols:
+        out = out.drop(columns=drop_cols)
+    return out
+
+
+def save_json(path: Path, obj: dict) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, default=str)
+
+
+# ============================================================================
+# 13) END-TO-END RUN
+# ============================================================================
+
+
+def load_yaml_config(path: str) -> dict:
+    config_path = Path(path)
+    if not config_path.exists():
+        raise FileNotFoundError(f"YAML config not found: {config_path.resolve()}")
+
+    with open(config_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    if not isinstance(cfg, dict):
+        raise ValueError("The YAML root must be a mapping/dictionary.")
+
+    return cfg
+
+
+def require_cfg(cfg: dict, *keys):
+    cur = cfg
+    traversed = []
+    for key in keys:
+        traversed.append(key)
+        if not isinstance(cur, dict) or key not in cur:
+            raise KeyError(
+                "Missing YAML configuration key: " + ".".join(traversed)
+            )
+        cur = cur[key]
+    return cur
+
+
+def resolve_project_root(cfg: dict, config_path: str) -> Path:
+    config_dir = Path(config_path).resolve().parent
+    root_value = str(cfg.get("project", {}).get("root", ".."))
+    root = Path(root_value)
+    if not root.is_absolute():
+        root = (config_dir / root).resolve()
+    return root
+
+
+def available_datasets(cfg: dict) -> List[str]:
+    entries = require_cfg(cfg, "datasets", "entries")
+    return [
+        str(name)
+        for name, spec in entries.items()
+        if isinstance(spec, dict) and bool(spec.get("enabled", True))
+    ]
+
+
+def config_to_args(
+    cfg: dict,
+    dataset_name: str,
+    config_path: str,
+    split_protocol: str,
+    cli_experiment: Optional[str] = None,
+) -> SimpleNamespace:
+    project_root = resolve_project_root(cfg, config_path)
+
+    datasets_cfg = require_cfg(cfg, "datasets")
+    entries = require_cfg(datasets_cfg, "entries")
+    if dataset_name not in entries:
+        raise KeyError(
+            f"Unknown dataset '{dataset_name}'. Available: {list(entries.keys())}"
+        )
+
+    ds = entries[dataset_name]
+    if not bool(ds.get("enabled", True)):
+        raise ValueError(f"Dataset '{dataset_name}' is disabled.")
+
+    dataset_root = Path(str(datasets_cfg.get("root", "datasets")))
+    if not dataset_root.is_absolute():
+        dataset_root = project_root / dataset_root
+
+    if split_protocol != "chronological":
+        raise ValueError("V2 accepts chronological PKLs only")
+
+    split_modes = ds.get("split_modes", {}) or {}
+    if split_protocol not in split_modes:
+        raise KeyError(
+            f"Dataset '{dataset_name}' has no folder configured for "
+            f"split protocol '{split_protocol}'. Configure "
+            f"datasets.entries.{dataset_name}.split_modes.{split_protocol}.folder"
+        )
+
+    split_spec = split_modes[split_protocol] or {}
+    dataset_dir = (
+        dataset_root / str(split_spec.get("folder"))
+    ).resolve()
+
+    files_cfg = require_cfg(datasets_cfg, "files")
+
+    train_path = dataset_dir / str(
+        split_spec.get(
+            "train", ds.get("train", files_cfg.get("train", "train.pkl"))
+        )
+    )
+    val_path = dataset_dir / str(
+        split_spec.get(
+            "val", ds.get("val", files_cfg.get("val", "val.pkl"))
+        )
+    )
+    test_path = dataset_dir / str(
+        split_spec.get(
+            "test", ds.get("test", files_cfg.get("test", "test.pkl"))
+        )
+    )
+
+    common_columns = dict(require_cfg(cfg, "columns"))
+    dataset_columns = ds.get("columns", {}) or {}
+    columns = {**common_columns, **dataset_columns}
+
+    model = require_cfg(cfg, "model")
+    training = require_cfg(cfg, "training")
+    loss = require_cfg(cfg, "loss")
+    anomaly = require_cfg(cfg, "anomaly")
+    drift = require_cfg(cfg, "drift")
+    controlled = require_cfg(cfg, "controlled_drift")
+    runtime = require_cfg(cfg, "runtime")
+    output = require_cfg(cfg, "output")
+    experiments = require_cfg(cfg, "experiments")
+    validation_cfg = cfg.get("validation", {}) or {}
+    tuning_cfg = validation_cfg.get("drift_tuning", {}) or {}
+
+    enabled_experiments = [
+        str(k)
+        for k, v in experiments.items()
+        if isinstance(v, dict) and bool(v.get("enabled", True))
+    ]
+
+    requested_experiment = (
+        cli_experiment or str(runtime.get("experiment", "all"))
+    )
+
+    if (
+        requested_experiment != "all"
+        and requested_experiment not in enabled_experiments
+    ):
+        raise ValueError(
+            f"Experiment '{requested_experiment}' is not enabled. "
+            f"Enabled: {enabled_experiments}"
+        )
+
+    output_base = Path(
+        str(output.get("root", "results_temporal_slm_paper5"))
+    )
+    if not output_base.is_absolute():
+        output_base = project_root / output_base
+
+    output_root = output_base / dataset_name / split_protocol
+
+    weights = require_cfg(anomaly, "score_weights")
+
+    return SimpleNamespace(
+        dataset_name=dataset_name,
+        split_protocol=split_protocol,
+        dataset_dir=str(dataset_dir),
+        project_root=str(project_root),
+        experiment=requested_experiment,
+
+        train=str(train_path),
+        val=str(val_path),
+        test=str(test_path),
+
+        id_col=str(columns.get("id", "Node_block_id")),
+        message_col=columns.get("message"),
+        timestamp_col=columns.get("timestamp"),
+        label_col=columns.get("label"),
+
+        slm_name=str(model["slm_name"]),
+        template_embed_dim=int(model["template_embed_dim"]),
+        time_embed_dim=int(model["time_embed_dim"]),
+        hidden_dim=int(model["gru_hidden"]),
+        gru_layers=int(model["gru_layers"]),
+        dropout=float(model["dropout"]),
+
+        seed=int(runtime.get("seed", 42)),
+        cpu=bool(runtime.get("cpu_only", False)),
+
+        train_internal_ratio=float(
+            training["train_internal_ratio"]
+        ),
+        normal_only_training=bool(
+            training.get("normal_only", True)
+        ),
+        window_size=int(training["window_size"]),
+        batch_size=int(training["batch_size"]),
+        embed_batch_size=int(training["embed_batch_size"]),
+        epochs=int(training["epochs"]),
+        patience=int(training["patience"]),
+        lr=float(training["learning_rate"]),
+        weight_decay=float(training.get("weight_decay", 1e-5)),
+        grad_clip=float(training.get("grad_clip", 5.0)),
+
+        template_loss_weight=float(loss["template"]),
+        semantic_loss_weight=float(loss["semantic"]),
+        time_loss_weight=float(loss["time"]),
+        label_smoothing=float(loss.get("label_smoothing", 0.0)),
+
+        anomaly_template_weight=float(weights["template"]),
+        anomaly_semantic_weight=float(weights["semantic"]),
+        anomaly_time_weight=float(weights["time"]),
+        topk_fraction=float(anomaly["topk_fraction"]),
+        anomaly_threshold_method=str(
+            anomaly.get("threshold_method", "quantile")
+        ),
+        anomaly_mad_k=float(anomaly.get("mad_k", 2.0)),
+        anomaly_quantile=float(
+            anomaly.get("threshold_quantile", 0.95)
+        ),
+        critical_anomaly_quantile=float(
+            anomaly.get("critical_threshold_quantile", 0.995)
+        ),
+
+        validation_calibration_fraction=float(
+            validation_cfg.get("calibration_fraction", 0.50)
+        ),
+        tune_combined_quantiles=[
+            float(x) for x in tuning_cfg.get(
+                "combined_quantiles", [0.95, 0.97, 0.99]
+            )
+        ],
+        tune_component_quantiles=[
+            float(x) for x in tuning_cfg.get(
+                "component_quantiles", [0.95, 0.97, 0.99]
+            )
+        ],
+        tune_component_agreements=[
+            int(x) for x in tuning_cfg.get(
+                "min_component_agreement", [1, 2]
+            )
+        ],
+        tune_coherences=[
+            float(x) for x in tuning_cfg.get(
+                "min_coherence", [0.70, 0.75, 0.80]
+            )
+        ],
+        tune_persistences=[
+            int(x) for x in tuning_cfg.get(
+                "persistence", [2, 3]
+            )
+        ],
+
+        drift_quantile=float(drift["threshold_quantile"]),
+        drift_component_quantile=float(
+            drift.get("component_threshold_quantile", 0.99)
+        ),
+        drift_min_component_agreement=int(
+            drift.get("min_component_agreement", 2)
+        ),
+        reference_window=int(drift["reference_window"]),
+        recent_window=int(drift["recent_window"]),
+        persistence=int(drift["persistence"]),
+        min_coherence=float(drift["min_coherence"]),
+        adapt_alpha=float(drift["adapt_alpha"]),
+        drift_semantic_weight=float(
+            drift.get("score_weights", {}).get("semantic", 0.50)
+        ),
+        drift_template_weight=float(
+            drift.get("score_weights", {}).get("template", 0.35)
+        ),
+        drift_time_weight=float(
+            drift.get("score_weights", {}).get("time", 0.15)
+        ),
+
+        drift_prefix=str(controlled.get("template_prefix", "Service activity: ")),
+        sudden_drift_label_window=int(
+            controlled["sudden_drift_label_window"]
+        ),
+        gradual_low=float(controlled["gradual_low"]),
+        gradual_high=float(controlled["gradual_high"]),
+        min_normal_sequences=int(
+            controlled["min_normal_sequences"]
+        ),
+
+        output_root=str(output_root),
+        scenario_dataset_dir=str(
+            output.get("scenario_dataset_dir", "scenarios")
+        ),
+
+
+    )
+
+
+def apply_yaml_globals(cfg: dict) -> None:
+    global DATA, SCENARIOS, NORMAL_LABEL_STRINGS
+
+    DATA = {}
+
+    experiments = require_cfg(cfg, "experiments")
+    SCENARIOS = {
+        str(k): str(v.get("name", k))
+        for k, v in experiments.items()
+        if isinstance(v, dict)
+    }
+
+    normal_values = require_cfg(cfg, "labels", "normal_values")
+    NORMAL_LABEL_STRINGS = {
+        str(v).strip().lower() for v in normal_values
+    }
+
+
+
+def preflight_node_id_leakage_check(args):
+    frames = {name: load_pickle_read_only(getattr(args,name)) for name in ("train","val","test")}
+    required = {args.id_col,args.message_col,args.timestamp_col,args.label_col,"SourceRowId","EventOrder"}
+    for name, df in frames.items():
+        missing=required-set(df.columns)
+        if missing: raise ValueError(f"{name}: missing columns {missing}")
+        if df.empty or df[list(required)].isna().any().any(): raise ValueError(f"{name}: empty or null required fields")
+        if df[args.id_col].nunique()!=df[args.id_col].astype(str).nunique(): raise ValueError(f"{name}: ambiguous string-normalized sequence IDs")
+        df[args.id_col]=df[args.id_col].astype(str)
+        if not df[args.label_col].isin([0,1]).all(): raise ValueError(f"{name}: BinaryLabel must be 0/1")
+        if df.groupby(args.id_col)[args.label_col].nunique().gt(1).any(): raise ValueError(f"{name}: inconsistent sequence labels")
+        if df.duplicated([args.id_col,"SourceRowId"]).any(): raise ValueError(f"{name}: duplicate source row within sequence")
+        for c in ("SourceRowId","EventOrder"):
+            if not pd.api.types.is_integer_dtype(df[c]) or df[c].lt(0).any(): raise ValueError(f"{name}: {c} must be nonnegative integer")
+        if df.groupby("EventOrder")["SourceRowId"].nunique().gt(1).any() or df.groupby("SourceRowId")["EventOrder"].nunique().gt(1).any(): raise ValueError(f"{name}: invalid source/order mapping")
+        if not args.dataset_name.upper().startswith("HDFS") and df.SourceRowId.duplicated().any(): raise ValueError(f"{name}: repeated raw event in fixed windows")
+        if not args.dataset_name.upper().startswith("HDFS"):
+            sizes=df.groupby(args.id_col).size()
+            if sizes.max()>120: raise ValueError(f"{name}: fixed window longer than 120")
+            order=df.groupby(args.id_col).EventOrder.agg(["min","max"]).sort_values("min")
+            if (order["max"].iloc[:-1].to_numpy() >= order["min"].iloc[1:].to_numpy()).any(): raise ValueError(f"{name}: overlapping fixed windows")
+        df=chronological_sort(normalize_timestamps(df,args.timestamp_col),args.id_col,args.timestamp_col)
+        if not df[args.timestamp_col].is_monotonic_increasing: raise ValueError(f"{name}: timestamp/EventOrder disagree")
+        frames[name]=df
+    pairs=[("train","val"),("train","test"),("val","test")]
+    overlaps={}
+    for x,y in pairs:
+        for col in (args.id_col,"SourceRowId","EventOrder"):
+            n=len(set(frames[x][col].unique()) & set(frames[y][col].unique()))
+            overlaps[f"{x}_{y}_{col}"]=n
+            if n: raise ValueError(f"Leakage {x}/{y} {col}: {n}")
+        if frames[x].EventOrder.max()>=frames[y].EventOrder.min(): raise ValueError(f"Chronological order failed {x}/{y}")
+        if frames[x][args.timestamp_col].max()>frames[y][args.timestamp_col].min(): raise ValueError(f"Timestamp order failed {x}/{y}")
+    normal_train=frames["train"][frames["train"][args.label_col]==0]
+    fit,stop,purge_train=strict_internal_split(normal_train,args.id_col,args.train_internal_ratio,2,"TRAIN fit/stop")
+    cal,dev,purge_val=strict_internal_split(frames["val"],args.id_col,args.validation_calibration_fraction,4,"VAL calibration/development")
+    normal_val=frames["val"][frames["val"][args.label_col]==0]
+    normal_ids=set(normal_val[args.id_col].astype(str))
+    if len(cal & normal_ids)<8 or len(dev & normal_ids)<args.min_normal_sequences: raise ValueError("Insufficient normal calibration/development sequences for drift tuning")
+    out=Path(args.output_root)/"shared"; out.mkdir(parents=True,exist_ok=True)
+    pd.DataFrame([(i,"fit") for i in sorted(fit)]+[(i,"early_stop") for i in sorted(stop)]+[(i,"purged") for i in sorted(purge_train)],columns=["Node_block_id","subset"]).to_csv(out/"train_internal_manifest.csv",index=False)
+    pd.DataFrame([(i,"calibration") for i in sorted(cal)]+[(i,"development") for i in sorted(dev)]+[(i,"purged") for i in sorted(purge_val)],columns=["Node_block_id","subset"]).to_csv(out/"validation_internal_manifest.csv",index=False)
+    report={"dataset":args.dataset_name,"status":"PASSED","overlap":overlaps,"chronological":True,"splits":{k:{"events":len(v),"sequences":v[args.id_col].nunique(),"start_order":int(v.EventOrder.min()),"end_order":int(v.EventOrder.max()),"normal_sequences":int(v.loc[v[args.label_col]==0,args.id_col].nunique()),"anomaly_sequences":int(v.loc[v[args.label_col]==1,args.id_col].nunique())} for k,v in frames.items()},"train_internal":{"fit":len(fit),"stop":len(stop),"purged":len(purge_train)},"validation_internal":{"calibration":len(cal),"development":len(dev),"purged":len(purge_val),"overlap":0}}
+    save_json(out/"preflight_audit.json",report)
+    print(json.dumps(report,indent=2)); return report
+
+
+@dataclass
+class RunInfo:
+    dataset_name: str
+    split_protocol: str
+    train_file: str
+    val_file: str
+    test_file: str
+    id_col: str
+    message_col: str
+    timestamp_col: str
+    label_col: Optional[str]
+    slm_name: str
+    device: str
+    seed: int
+    train_internal_ratio: float
+    window_size: int
+
+
+def run(args) -> None:
+    set_seed(args.seed)
+
+    train_path = args.train
+    val_path = args.val
+    test_path = args.test
+
+    print("=" * 78)
+    print(
+        f"Temporal-Semantic Chronological ADLS V3 | "
+        f"Dataset={args.dataset_name} | "
+        f"PKL={args.split_protocol.upper()} | A/B/C experiments"
+    )
+    print("=" * 78)
+    print(f"DATASET DIR: {args.dataset_dir}")
+    print(f"TRAIN: {train_path}")
+    print(f"VAL  : {val_path}")
+    print(f"TEST : {test_path}")
+
+    train_df = load_pickle_read_only(train_path)
+    val_df = load_pickle_read_only(val_path)
+    test_df = load_pickle_read_only(test_path)
+
+    id_col = args.id_col
+
+    if id_col not in train_df.columns:
+        raise KeyError(
+            f"ID column '{id_col}' not found in TRAIN. "
+            f"Available: {list(train_df.columns)}"
+        )
+
+    message_col = resolve_column(
+        train_df,
+        args.message_col,
+        MESSAGE_CANDIDATES,
+        True,
+    )
+    time_col = resolve_column(
+        train_df,
+        args.timestamp_col,
+        TIME_CANDIDATES,
+        True,
+    )
+    label_col = resolve_column(
+        train_df,
+        args.label_col,
+        LABEL_CANDIDATES,
+        False,
+    )
+
+    print(f"[input] semantic/template column: {message_col}")
+    print(f"[input] timestamp column: {time_col}")
+    print(f"[input] label column: {label_col}")
+
+    for split_name, df in [
+        ("val", val_df),
+        ("test", test_df),
+    ]:
+        for col in [id_col, message_col, time_col]:
+            if col not in df.columns:
+                raise KeyError(
+                    f"{split_name} is missing required column '{col}'."
+                )
+
+    if args.normal_only_training:
+        if not label_col or label_col not in train_df.columns:
+            raise ValueError(
+                "training.normal_only=true requires a label column in train.pkl."
+            )
+        if label_col not in val_df.columns:
+            raise ValueError(
+                "training.normal_only=true also requires the same label column in "
+                "val.pkl because anomaly-score calibration and threshold selection "
+                "must use NORMAL validation sequences only."
+            )
+
+    if label_col and label_col not in test_df.columns:
+        print(
+            f"[warning] '{label_col}' is not available in test.pkl. "
+            "Inference will run, but final classification metrics will be unavailable."
+        )
+
+    train_df = chronological_sort(
+        normalize_timestamps(train_df, time_col),
+        id_col,
+        time_col,
+    )
+    val_df = chronological_sort(
+        normalize_timestamps(val_df, time_col),
+        id_col,
+        time_col,
+    )
+    test_df = chronological_sort(
+        normalize_timestamps(test_df, time_col),
+        id_col,
+        time_col,
+    )
+
+    train_df.index = np.arange(len(train_df))
+    val_df.index = np.arange(len(val_df))
+    test_df.index = np.arange(len(test_df))
+
+    check_split_id_leakage(
+        train_df,
+        val_df,
+        test_df,
+        id_col,
+    )
+    print("[OK] No Node_block_id overlap across train / val / test.")
+
+    # ------------------------------------------------------------------
+    # SEMI-SUPERVISED ONE-CLASS TRAIN SELECTION
+    # ------------------------------------------------------------------
+    if args.normal_only_training:
+        if not label_col or label_col not in train_df.columns:
+            raise ValueError(
+                "training.normal_only=true requires a label column in train.pkl. "
+                "Set columns.label explicitly if auto-detection cannot find it."
+            )
+
+        normal_train_ids, anomalous_train_ids = partition_sequence_ids_by_label(
+            train_df,
+            id_col,
+            label_col,
+        )
+
+        total_train_sequences = len(normal_train_ids) + len(anomalous_train_ids)
+
+        if len(normal_train_ids) < 4:
+            raise ValueError(
+                "Need at least 4 normal TRAIN sequences for normal-only fitting "
+                "and internal early stopping."
+            )
+
+        print(
+            f"[SEMI-SUPERVISED TRAIN] total={total_train_sequences:,} sequences | "
+            f"normal={len(normal_train_ids):,} | "
+            f"excluded anomalous={len(anomalous_train_ids):,} | "
+            f"normal_fraction={len(normal_train_ids) / max(total_train_sequences, 1):.4f}"
+        )
+
+        normal_train_df = train_df[
+            train_df[id_col].astype(str).isin(normal_train_ids)
+        ].copy()
+
+        fit_ids, stop_ids = split_train_by_sequence_time(
+            normal_train_df,
+            id_col,
+            time_col,
+            args.train_internal_ratio,
+        )
+    else:
+        normal_train_ids = set(
+            train_df[id_col].astype(str).unique().tolist()
+        )
+        anomalous_train_ids = set()
+
+        fit_ids, stop_ids = split_train_by_sequence_time(
+            train_df,
+            id_col,
+            time_col,
+            args.train_internal_ratio,
+        )
+
+    print(
+        f"[TRAIN internal split] fit={len(fit_ids)} NORMAL sequences | "
+        f"early-stop={len(stop_ids)} NORMAL sequences"
+        if args.normal_only_training
+        else
+        f"[TRAIN internal split] fit={len(fit_ids)} sequences | "
+        f"early-stop={len(stop_ids)} sequences"
+    )
+
+    out_root = Path(args.output_root)
+    shared_dir = out_root / "shared"
+    cache_dir = shared_dir / "embedding_cache"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+
+    device = torch.device(
+        "cuda"
+        if torch.cuda.is_available() and not args.cpu
+        else "cpu"
+    )
+    print(f"[device] {device}")
+
+    # ------------------------------------------------------------------
+    # TEMPLATE VOCABULARY
+    # ------------------------------------------------------------------
+    vocabulary = TemplateVocabulary()
+
+    vocab_fit_mask = train_df[id_col].astype(str).isin(fit_ids)
+    vocabulary.fit(
+        train_df.loc[vocab_fit_mask, message_col].astype(str).tolist()
+    )
+
+    print(
+        f"[template vocab] fitted on "
+        f"{len(fit_ids):,} "
+        f"{'normal ' if args.normal_only_training else ''}TRAIN-fit sequences only"
+    )
+
+    train_template_ids = vocabulary.encode(
+        train_df[message_col].astype(str).tolist()
+    )
+    val_template_ids = vocabulary.encode(
+        val_df[message_col].astype(str).tolist()
+    )
+    val_unk_rate = float(np.mean(val_template_ids == TemplateVocabulary.UNK_ID))
+    print(f"[template vocab] size={len(vocabulary):,} | VAL UNK={val_unk_rate:.4%}")
+
+    save_json(
+        shared_dir / "template_vocabulary.json",
+        vocabulary.to_dict(),
+    )
+
+    # ------------------------------------------------------------------
+    # FROZEN MiniLM SEMANTIC EMBEDDINGS
+    # ------------------------------------------------------------------
+    if SentenceTransformer is None:
+        raise ImportError(
+            "sentence-transformers is required for --stage run/all model work. "
+            "Install requirements.txt in the project environment. "
+            "Preparation and preflight checks do not require it."
+        )
+
+    slm = SentenceTransformer(
+        args.slm_name,
+        device=str(device),
+    )
+
+    train_emb = encode_to_memmap(
+        train_df,
+        train_path,
+        message_col,
+        slm,
+        args.slm_name,
+        cache_dir / "train",
+        args.embed_batch_size,
+    )
+    val_emb = encode_to_memmap(
+        val_df,
+        val_path,
+        message_col,
+        slm,
+        args.slm_name,
+        cache_dir / "val",
+        args.embed_batch_size,
+    )
+    semantic_dim = int(train_emb.shape[1])
+    if semantic_dim != int(val_emb.shape[1]):
+        raise RuntimeError("MiniLM dimensions differ across train/val")
+
+    # ------------------------------------------------------------------
+    # TIME NORMALIZATION: TRAIN-FIT ONLY
+    # ------------------------------------------------------------------
+    time_scaler = TimeScaler()
+    time_scaler.fit(
+        train_df,
+        id_col,
+        time_col,
+        fit_ids,
+    )
+
+    # ------------------------------------------------------------------
+    # SELF-SUPERVISED MULTI-HEAD TRAINING
+    # ------------------------------------------------------------------
+    train_ds = SequenceWindowDataset(
+        train_df,
+        train_emb,
+        train_template_ids,
+        id_col,
+        time_col,
+        time_scaler,
+        args.window_size,
+        selected_ids=fit_ids,
+        return_meta=False,
+    )
+
+    stop_ds = SequenceWindowDataset(
+        train_df,
+        train_emb,
+        train_template_ids,
+        id_col,
+        time_col,
+        time_scaler,
+        args.window_size,
+        selected_ids=stop_ids,
+        return_meta=False,
+    )
+
+    print(
+        f"[windows] train={len(train_ds):,} | "
+        f"internal-stop={len(stop_ds):,}"
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        drop_last=False,
+        num_workers=0,
+    )
+
+    stop_loader = DataLoader(
+        stop_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        drop_last=False,
+        num_workers=0,
+    )
+
+    model = MultiHeadAttentionGRU(
+        vocab_size=len(vocabulary),
+        semantic_dim=semantic_dim,
+        template_embed_dim=args.template_embed_dim,
+        time_dim=args.time_embed_dim,
+        hidden_dim=args.hidden_dim,
+        layers=args.gru_layers,
+        dropout=args.dropout,
+    ).to(device)
+
+    history = train_temporal_model(
+        model=model,
+        train_loader=train_loader,
+        stop_loader=stop_loader,
+        device=device,
+        epochs=args.epochs,
+        patience=args.patience,
+        lr=args.lr,
+        template_weight=args.template_loss_weight,
+        semantic_weight=args.semantic_loss_weight,
+        time_weight=args.time_loss_weight,
+        label_smoothing=args.label_smoothing,
+        weight_decay=args.weight_decay,
+        grad_clip=args.grad_clip,
+    )
+
+    torch.save(
+        model.state_dict(),
+        shared_dir / "multihead_attention_gru.pt",
+    )
+
+    # ------------------------------------------------------------------
+    # VALIDATION PROTOCOL (V2)
+    #
+    # val.pkl is split chronologically at Node_block_id level into:
+    #   1) CALIBRATION portion
+    #      - normal-only component scaling
+    #      - anomaly threshold
+    #      - critical anomaly threshold
+    #      - normal drift-score distributions
+    #
+    #   2) DRIFT-DEVELOPMENT portion
+    #      - controlled sudden/gradual drift scenarios
+    #      - drift hyperparameter selection
+    #
+    # TEST is not touched until all settings are locked.
+    # ------------------------------------------------------------------
+    val_calibration_ids, val_development_ids = (
+        split_validation_ids_chronologically(
+            val_df,
+            id_col,
+            time_col,
+            args.validation_calibration_fraction,
+        )
+    )
+
+    val_calibration_df = val_df[
+        val_df[id_col].astype(str).isin(val_calibration_ids)
+    ].copy()
+    val_development_df = val_df[
+        val_df[id_col].astype(str).isin(val_development_ids)
+    ].copy()
+
+    (
+        val_calibration_normal_ids,
+        val_calibration_anomalous_ids,
+    ) = partition_sequence_ids_by_label(
+        val_calibration_df,
+        id_col,
+        label_col,
+    )
+
+    (
+        val_development_normal_ids,
+        val_development_anomalous_ids,
+    ) = partition_sequence_ids_by_label(
+        val_development_df,
+        id_col,
+        label_col,
+    )
+
+    if len(val_calibration_normal_ids) == 0:
+        raise ValueError(
+            "Validation calibration portion contains no normal sequences."
+        )
+    if len(val_development_normal_ids) < args.min_normal_sequences:
+        raise ValueError(
+            f"Validation drift-development portion needs at least "
+            f"{args.min_normal_sequences} normal sequences; "
+            f"found {len(val_development_normal_ids)}."
+        )
+
+    print(
+        f"[VAL split] calibration={len(val_calibration_ids):,} sequences | "
+        f"drift-development={len(val_development_ids):,} sequences"
+    )
+    print(
+        f"[VAL calibration] normal={len(val_calibration_normal_ids):,} | "
+        f"anomalous excluded={len(val_calibration_anomalous_ids):,}"
+    )
+    print(
+        f"[VAL drift-development] normal={len(val_development_normal_ids):,} | "
+        f"anomalous preserved for controlled scenarios="
+        f"{len(val_development_anomalous_ids):,}"
+    )
+
+    # Score all validation events once.
+    val_score_ds = SequenceWindowDataset(
+        val_df,
+        val_emb,
+        val_template_ids,
+        id_col,
+        time_col,
+        time_scaler,
+        args.window_size,
+        selected_ids=None,
+        return_meta=True,
+    )
+
+    val_raw_events = score_events_raw(
+        model,
+        val_score_ds,
+        val_df,
+        id_col,
+        time_col,
+        device,
+        args.batch_size,
+    )
+
+    if args.experiment == "A" and getattr(args, "v3_anomaly_only", False):
+        from anomaly_v3 import run_anomaly_a
+        def score_original_test():
+            features = test_df[[id_col, message_col, time_col, "EventOrder"]].reset_index(drop=True)
+            ids = vocabulary.encode(features[message_col].astype(str).tolist())
+            emb = encode_to_memmap(features, test_path, message_col, slm, args.slm_name, cache_dir / "test_A", args.embed_batch_size)
+            ds = SequenceWindowDataset(features, emb, ids, id_col, time_col, time_scaler, args.window_size, return_meta=True)
+            return score_events_raw(model, ds, features, id_col, time_col, device, args.batch_size)
+        run_anomaly_a(args, shared_dir, val_raw_events, val_calibration_normal_ids,
+            val_development_normal_ids, val_calibration_anomalous_ids, val_development_anomalous_ids,
+            score_original_test, test_df, id_col, label_col)
+        return
+
+    # Fit component normalization only on NORMAL calibration events.
+    val_calibration_normal_events_raw = val_raw_events[
+        val_raw_events["Node_block_id"]
+        .astype(str)
+        .isin(val_calibration_normal_ids)
+    ].copy()
+
+    if len(val_calibration_normal_events_raw) == 0:
+        raise ValueError(
+            "Normal validation calibration sequences produced no scoreable events."
+        )
+
+    component_calibrator = RobustComponentCalibrator()
+    component_calibrator.fit(
+        val_calibration_normal_events_raw
+    )
+
+    val_events = combine_event_scores(
+        val_raw_events,
+        component_calibrator,
+        args.anomaly_template_weight,
+        args.anomaly_semantic_weight,
+        args.anomaly_time_weight,
+    )
+
+    val_seq = build_sequence_table(
+        val_df,
+        val_emb,
+        val_events,
+        id_col,
+        message_col,
+        time_col,
+        label_col,
+        args.topk_fraction,
+    )
+
+    val_calibration_seq = filter_sequence_table_by_ids(
+        val_seq,
+        val_calibration_ids,
+    )
+    val_development_seq = filter_sequence_table_by_ids(
+        val_seq,
+        val_development_ids,
+    )
+
+    calibration_normal_seq_scores = (
+        val_calibration_seq.loc[
+            val_calibration_seq["Node_block_id"]
+            .astype(str)
+            .isin(val_calibration_normal_ids),
+            "anomaly_score",
+        ]
+        .to_numpy(dtype=float)
+    )
+
+    if len(calibration_normal_seq_scores) == 0:
+        raise ValueError(
+            "No normal validation calibration sequence scores are available."
+        )
+
+    (
+        anomaly_threshold,
+        anomaly_threshold_info,
+    ) = calibrate_anomaly_threshold(
+        calibration_normal_seq_scores,
+        method=args.anomaly_threshold_method,
+        quantile=args.anomaly_quantile,
+        mad_k=args.anomaly_mad_k,
+    )
+
+    critical_anomaly_threshold = float(
+        np.quantile(
+            calibration_normal_seq_scores,
+            args.critical_anomaly_quantile,
+        )
+    )
+
+    anomaly_threshold_info.update(
+        {
+            "calibration_protocol": (
+                "chronological_validation_calibration_portion_normal_only"
+            ),
+            "validation_calibration_fraction": float(
+                args.validation_calibration_fraction
+            ),
+            "normal_calibration_sequences": int(
+                len(val_calibration_normal_ids)
+            ),
+            "excluded_anomalous_calibration_sequences": int(
+                len(val_calibration_anomalous_ids)
+            ),
+        }
+    )
+
+    save_json(
+        shared_dir / "component_calibration.json",
+        {
+            "calibration_protocol": (
+                "normal_events_from_validation_calibration_portion_only"
+            ),
+            "normal_calibration_sequences": int(
+                len(val_calibration_normal_ids)
+            ),
+            "component_stats": component_calibrator.to_dict(),
+        },
+    )
+    save_json(
+        shared_dir / "anomaly_threshold_calibration.json",
+        anomaly_threshold_info,
+    )
+    save_json(
+        shared_dir / "critical_anomaly_threshold.json",
+        {
+            "protocol": (
+                "normal_sequences_from_validation_calibration_portion_only"
+            ),
+            "quantile": float(args.critical_anomaly_quantile),
+            "threshold": float(critical_anomaly_threshold),
+        },
+    )
+
+    print(
+        f"[anomaly threshold: VAL calibration NORMAL only] "
+        f"threshold={anomaly_threshold:.6f}"
+    )
+    print(
+        f"[critical anomaly threshold] "
+        f"q={args.critical_anomaly_quantile:.4f} | "
+        f"threshold={critical_anomaly_threshold:.6f}"
+    )
+
+    # ------------------------------------------------------------------
+    # NORMAL calibration sequences define drift-score distributions.
+    # Windows are fixed (reference/recent); quantiles are tuned later.
+    # ------------------------------------------------------------------
+    normal_val_calibration_for_drift = (
+        val_calibration_seq[
+            val_calibration_seq["Node_block_id"]
+            .astype(str)
+            .isin(val_calibration_normal_ids)
+        ]
+        .sort_values("original_position", kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+    effective_ref, effective_recent = choose_effective_drift_windows(
+        len(normal_val_calibration_for_drift),
+        args.reference_window,
+        args.recent_window,
+    )
+
+    calibration_drift_components = rolling_drift_component_scores(
+        normal_val_calibration_for_drift,
+        effective_ref,
+        effective_recent,
+        args.drift_semantic_weight,
+        args.drift_template_weight,
+        args.drift_time_weight,
+    )
+
+    if len(calibration_drift_components) == 0:
+        raise ValueError(
+            "Validation calibration portion produced no drift-score windows."
+        )
+
+    # ------------------------------------------------------------------
+    # Construct CONTROLLED validation B/C scenarios from the development
+    # portion only. These are used exclusively for hyperparameter selection.
+    # ------------------------------------------------------------------
+    def make_scenarios(source):
+        return build_event_scenarios(source, id_col, message_col, time_col, label_col,
+            seed=args.seed, sudden_drift_label_window=args.sudden_drift_label_window,
+            gradual_low=args.gradual_low, gradual_high=args.gradual_high,
+            min_normal_sequences=args.min_normal_sequences, prefix=args.drift_prefix)
+
+    def score_scenario(events, manifest, source_path, tag):
+        # Explicit feature allowlist. No labels or scenario metadata to the model.
+        features=events[[id_col,message_col,time_col,"EventOrder"]].reset_index(drop=True)
+        template_ids=vocabulary.encode(features[message_col].astype(str).tolist())
+        embeddings=encode_to_memmap(features, source_path, message_col, slm, args.slm_name, cache_dir/tag, args.embed_batch_size)
+        if embeddings.shape[1]!=semantic_dim: raise RuntimeError("Embedding dimension mismatch")
+        ds=SequenceWindowDataset(features, embeddings, template_ids, id_col, time_col,
+            time_scaler, args.window_size, selected_ids=None, return_meta=True)
+        raw=score_events_raw(model, ds, features, id_col, time_col, device, args.batch_size)
+        combined=combine_event_scores(raw, component_calibrator, args.anomaly_template_weight,
+            args.anomaly_semantic_weight, args.anomaly_time_weight)
+        seq=build_sequence_table(features, embeddings, combined, id_col, message_col,
+            time_col, None, args.topk_fraction)
+        if seq.Node_block_id.tolist()!=manifest.Node_block_id.tolist():
+            raise RuntimeError(f"Scenario {tag}: completion order mismatch")
+        if not np.array_equal(seq.n_events.to_numpy(),manifest.n_events.to_numpy()):
+            raise RuntimeError(f"Scenario {tag}: event accounting mismatch")
+        metadata=manifest.drop(columns=["start_order","end_order","n_events","original_position"])
+        seq=seq.merge(metadata,on="Node_block_id",validate="one_to_one",sort=False)
+        return seq,float(np.mean(template_ids==TemplateVocabulary.UNK_ID))
+
+    development_frames, development_manifests, validation_scenario_meta = make_scenarios(val_development_df)
+    validation_scenarios={k:score_scenario(development_frames[k],development_manifests[k],val_path,"development_"+k)[0] for k in ("B","C")}
+    del development_frames, development_manifests
+    validation_scenario_meta["source"]="validation_drift_development_portion_only"
+    save_json(shared_dir / "validation_drift_scenario_metadata.json",validation_scenario_meta)
+
+    # ------------------------------------------------------------------
+    # Tune drift hyperparameters on VALIDATION B/C only.
+    # ------------------------------------------------------------------
+    best_drift_cfg, tuning_table = tune_drift_hyperparameters(
+        calibration_components=calibration_drift_components,
+        dev_scenarios=validation_scenarios,
+        anomaly_threshold=anomaly_threshold,
+        critical_anomaly_threshold=critical_anomaly_threshold,
+        reference_window=effective_ref,
+        recent_window=effective_recent,
+        semantic_weight=args.drift_semantic_weight,
+        template_weight=args.drift_template_weight,
+        time_weight=args.drift_time_weight,
+        combined_quantiles=args.tune_combined_quantiles,
+        component_quantiles=args.tune_component_quantiles,
+        component_agreements=args.tune_component_agreements,
+        coherences=args.tune_coherences,
+        persistences=args.tune_persistences,
+    )
+
+    tuning_table.to_csv(
+        shared_dir / "validation_drift_hyperparameter_search.csv",
+        index=False,
+    )
+    save_json(
+        shared_dir / "selected_drift_hyperparameters.json",
+        best_drift_cfg,
+    )
+
+    drift_threshold = float(
+        best_drift_cfg["drift_threshold"]
+    )
+    semantic_drift_threshold = float(
+        best_drift_cfg["semantic_threshold"]
+    )
+    template_drift_threshold = float(
+        best_drift_cfg["template_threshold"]
+    )
+    time_drift_threshold = float(
+        best_drift_cfg["time_threshold"]
+    )
+    selected_component_agreement = int(
+        best_drift_cfg["min_component_agreement"]
+    )
+    selected_min_coherence = float(
+        best_drift_cfg["min_coherence"]
+    )
+    selected_persistence = int(
+        best_drift_cfg["persistence"]
+    )
+    selected_drift_quantile = float(
+        best_drift_cfg["combined_quantile"]
+    )
+    selected_component_quantile = float(
+        best_drift_cfg["component_quantile"]
+    )
+
+    print(
+        "[VAL drift tuning] selected: "
+        f"combined_q={selected_drift_quantile:.2f}, "
+        f"component_q={selected_component_quantile:.2f}, "
+        f"agreement={selected_component_agreement}/3, "
+        f"coherence={selected_min_coherence:.2f}, "
+        f"persistence={selected_persistence}"
+    )
+    print(
+        "[VAL drift tuning] "
+        f"detected={best_drift_cfg['detected_events']}/2 | "
+        f"mean false alarms/1000={best_drift_cfg['mean_false_alarms_per_1000']:.4f} | "
+        f"mean normalized delay={best_drift_cfg['mean_normalized_delay']:.4f}"
+    )
+
+    save_json(
+        shared_dir / "validation_protocol_v2.json",
+        {
+            "calibration_fraction": float(
+                args.validation_calibration_fraction
+            ),
+            "calibration_sequence_count": int(
+                len(val_calibration_ids)
+            ),
+            "development_sequence_count": int(
+                len(val_development_ids)
+            ),
+            "selection_metric_primary": "maximize_detected_events_on_validation_B_C",
+            "selection_tiebreak_1": "lower_pre_change_false_drift_decisions_per_1000",
+            "selection_tiebreak_2": "lower_normalized_detection_delay",
+            "test_used_for_tuning": False,
+        },
+    )
+
+    # ------------------------------------------------------------------
+    # TEST: MULTI-COMPONENT SCORES WITH LOCKED MODEL + LOCKED CALIBRATION
+    # ------------------------------------------------------------------
+    # Create test scenarios only after all parameters have been locked.
+    test_frames, test_manifests, scenario_meta=make_scenarios(test_df)
+    scenario_dataset_dir=Path(args.output_root)/args.scenario_dataset_dir
+    # Explicitly recheck source isolation for each derived benchmark.
+    for k,frame in test_frames.items():
+        for other in (train_df,val_df):
+            for col in (id_col,"SourceRowId","EventOrder"):
+                if set(frame[col].unique()) & set(other[col].unique()):
+                    raise RuntimeError(f"Scenario {k}: leakage through {col}")
+    export_summary=export_frozen(test_frames,test_manifests,scenario_meta,scenario_dataset_dir)
+    save_json(shared_dir / "scenario_generation_metadata.json",scenario_meta)
+    print(f"[scenario export] Frozen A/B/C datasets: {scenario_dataset_dir.resolve()}")
+    # Score the actual modified content independently for each scenario.
+    scenarios={}; test_unk_rates={}
+    for k in ("A","B","C"):
+        scenarios[k],test_unk_rates[k]=score_scenario(test_frames.pop(k),test_manifests[k],test_path,"test_"+k)
+        dataframe_for_csv(scenarios[k]).to_csv(shared_dir/f"test_sequence_scores_{k}.csv",index=False)
+    test_unk_rate=test_unk_rates["A"]
+    save_json(shared_dir/"scenario_scoring_protocol.json",{"frozen_model":True,"scores_recomputed_per_scenario":True,"unknown_template_rates":test_unk_rates,"test_used_for_tuning":False})
+
+    selected = (
+        ["A", "B", "C"]
+        if args.experiment == "all"
+        else [args.experiment]
+    )
+
+    summary = {}
+
+    for key in selected:
+        scenario_df = scenarios[key]
+        scenario_dir = out_root / key
+        scenario_dir.mkdir(parents=True, exist_ok=True)
+
+        dataframe_for_csv(scenario_df).to_csv(
+            scenario_dir / "scenario_manifest.csv",
+            index=False,
+        )
+
+        enable_drift = (key != "A")
+
+        non_adaptive_df = classify_scenario(
+            scenario_df,
+            anomaly_threshold,
+            critical_anomaly_threshold,
+            drift_threshold,
+            semantic_drift_threshold,
+            template_drift_threshold,
+            time_drift_threshold,
+            selected_component_agreement,
+            effective_ref,
+            effective_recent,
+            selected_persistence,
+            selected_min_coherence,
+            args.drift_semantic_weight,
+            args.drift_template_weight,
+            args.drift_time_weight,
+            online_adapt=False,
+            adapt_alpha=args.adapt_alpha,
+            enable_drift=enable_drift,
+        )
+
+        drift_adaptive_df = classify_scenario(
+            scenario_df,
+            anomaly_threshold,
+            critical_anomaly_threshold,
+            drift_threshold,
+            semantic_drift_threshold,
+            template_drift_threshold,
+            time_drift_threshold,
+            selected_component_agreement,
+            effective_ref,
+            effective_recent,
+            selected_persistence,
+            selected_min_coherence,
+            args.drift_semantic_weight,
+            args.drift_template_weight,
+            args.drift_time_weight,
+            online_adapt=True,
+            adapt_alpha=args.adapt_alpha,
+            enable_drift=enable_drift,
+        )
+
+        dataframe_for_csv(
+            non_adaptive_df
+        ).to_csv(
+            scenario_dir
+            / "test_predictions_NON_ADAPTIVE.csv",
+            index=False,
+        )
+
+        dataframe_for_csv(
+            drift_adaptive_df
+        ).to_csv(
+            scenario_dir
+            / "test_predictions_DRIFT_ADAPTIVE.csv",
+            index=False,
+        )
+
+        metrics = {
+            "scenario": key,
+            "scenario_name": SCENARIOS[key],
+            "evaluation_mode": (
+                "binary_anomaly_only"
+                if key == "A"
+                else "binary_anomaly_plus_event_based_drift"
+            ),
+            "non_adaptive": {
+                "binary_anomaly": standard_binary_metrics(
+                    non_adaptive_df
+                ),
+                "drift_event": (
+                    None
+                    if key == "A"
+                    else drift_event_metrics(
+                        non_adaptive_df
+                    )
+                ),
+            },
+            "drift_adaptive": {
+                "binary_anomaly": standard_binary_metrics(
+                    drift_adaptive_df
+                ),
+                "drift_event": (
+                    None
+                    if key == "A"
+                    else drift_event_metrics(
+                        drift_adaptive_df
+                    )
+                ),
+            },
+        }
+
+        # Keep only agreed headline metrics. Normalized delay is an optional
+        # secondary diagnostic for gradual drift, not part of the main table.
+        gradual_delay = {}
+        for mode, pred_df in [("non_adaptive", non_adaptive_df), ("drift_adaptive", drift_adaptive_df)]:
+            common = post_change_binary_metrics(pred_df) if key != "A" else None
+            metrics[mode]["post_change_binary"] = (
+                {"post_change_false_anomaly_rate": common["post_change_false_anomaly_rate"]}
+                if common is not None else None
+            )
+            event = metrics[mode]["drift_event"]
+            if event is not None:
+                if key == "C":
+                    gradual_delay[mode] = {
+                        "normalized_detection_delay": event["normalized_detection_delay"],
+                        "transition_start_position": event["drift_start_position"],
+                        "transition_end_position": event["drift_end_position"],
+                    }
+                metrics[mode]["drift_event"] = {k: event[k] for k in (
+                    "drift_detected", "detection_delay_sequences",
+                    "false_drift_alarms_per_1000_pre_change_sequences",
+                )}
+        if key == "C":
+            save_json(scenario_dir / "gradual_delay_secondary.json", gradual_delay)
+        save_json(
+            scenario_dir / "metrics.json",
+            metrics,
+        )
+
+        for mode_key, mode_label in [
+            ("non_adaptive", "NON_ADAPTIVE"),
+            ("drift_adaptive", "DRIFT_ADAPTIVE"),
+        ]:
+            binary_metrics = metrics[mode_key]["binary_anomaly"]
+
+            if binary_metrics:
+                rows = []
+                for cls in ["Class 0", "Class 1"]:
+                    row = {"class": cls}
+                    row.update(binary_metrics[cls])
+                    rows.append(row)
+
+                pd.DataFrame(rows).to_csv(
+                    scenario_dir
+                    / f"classification_report_BINARY_{mode_label}.csv",
+                    index=False,
+                )
+
+            if key != "A":
+                event_metrics = metrics[mode_key]["drift_event"]
+                if event_metrics:
+                    save_json(
+                        scenario_dir
+                        / f"drift_event_metrics_{mode_label}.json",
+                        event_metrics,
+                    )
+
+
+        summary[key] = metrics
+
+        print("\n" + "-" * 78)
+        print(f"Experiment {key}: {SCENARIOS[key]}")
+        if key == "A":
+            print(
+                "Evaluation mode: PURE BINARY ANOMALY BENCHMARK "
+                "(drift decisions disabled)"
+            )
+        else:
+            print(
+                "Evaluation mode: ANOMALY + CONCEPT DRIFT "
+                "(two-level anomaly protection enabled)"
+            )
+        print("-" * 78)
+
+        for display_name, mode_key, result_df in [
+            (
+                "NON-ADAPTIVE",
+                "non_adaptive",
+                non_adaptive_df,
+            ),
+            (
+                "DRIFT-ADAPTIVE",
+                "drift_adaptive",
+                drift_adaptive_df,
+            ),
+        ]:
+            print(
+                f"\n[{display_name}] "
+                "Binary anomaly classification report"
+            )
+
+            binary_text = printable_binary_report(
+                result_df
+            )
+            print(
+                binary_text
+                if binary_text
+                else "Binary labels unavailable."
+            )
+
+            if key != "A":
+                common = metrics[mode_key]["post_change_binary"]
+                if common:
+                    rate = common["post_change_false_anomaly_rate"]
+                    formatted_rate = f"{rate:.4f}" if rate is not None else "N/A"
+                    print(f"  post-change false-anomaly rate={formatted_rate}")
+                event = metrics[mode_key]["drift_event"]
+
+                if event:
+                    print(f"[{display_name}] Drift-event metrics")
+                    print(
+                        f"  detected={event['drift_detected']} | "
+                        f"delay={event['detection_delay_sequences']} sequences | "
+                        f"false drift alarms / 1000 pre-change="
+                        f"{event['false_drift_alarms_per_1000_pre_change_sequences']}"
+                    )
+
+    run_info = RunInfo(
+        dataset_name=args.dataset_name,
+        split_protocol=args.split_protocol,
+        train_file=train_path,
+        val_file=val_path,
+        test_file=test_path,
+        id_col=id_col,
+        message_col=message_col,
+        timestamp_col=time_col,
+        label_col=label_col,
+        slm_name=args.slm_name,
+        device=str(device),
+        seed=args.seed,
+        train_internal_ratio=args.train_internal_ratio,
+        window_size=args.window_size,
+    )
+
+    save_json(
+        shared_dir / "run_info.json",
+        asdict(run_info),
+    )
+
+    save_json(
+        shared_dir / "training_history.json",
+        history,
+    )
+
+    save_json(
+        shared_dir / "all_selected_metrics.json",
+        summary,
+    )
+
+    # Paper-ready metric table.
+    # Only retained metrics are written.
+    paper_rows = []
+
+    for scenario_key, scenario_metrics in summary.items():
+        for mode_key in ["non_adaptive", "drift_adaptive"]:
+            mode_metrics = scenario_metrics[mode_key]
+
+            row = {
+                "split_protocol": args.split_protocol,
+                "scenario": scenario_key,
+                "scenario_name": scenario_metrics["scenario_name"],
+                "mode": mode_key,
+            }
+
+            binary = mode_metrics.get("binary_anomaly")
+            if binary:
+                for cls_key, prefix in [
+                    ("Class 0", "class0"),
+                    ("Class 1", "anomaly"),
+                ]:
+                    row[f"{prefix}_precision"] = (
+                        binary[cls_key]["precision"]
+                    )
+                    row[f"{prefix}_recall"] = (
+                        binary[cls_key]["recall"]
+                    )
+                    row[f"{prefix}_f1"] = (
+                        binary[cls_key]["f1-score"]
+                    )
+
+            common = mode_metrics.get("post_change_binary")
+            if common:
+                row.update(common)
+            event = mode_metrics.get("drift_event")
+            if event:
+                row.update(event)
+
+            paper_rows.append(row)
+
+    paper_columns = [
+        "split_protocol", "scenario", "scenario_name", "mode",
+        "class0_precision", "class0_recall", "class0_f1",
+        "anomaly_precision", "anomaly_recall", "anomaly_f1",
+        "post_change_false_anomaly_rate", "drift_detected",
+        "detection_delay_sequences", "false_drift_alarms_per_1000_pre_change_sequences",
+    ]
+    paper = pd.DataFrame(paper_rows).reindex(columns=paper_columns)
+    paper.to_csv(shared_dir / "paper_metrics_summary_v2_final.csv", index=False)
+
+    # Separate paper-ready reports, with no inapplicable drift rows from A.
+    identity = ["split_protocol", "scenario", "scenario_name", "mode"]
+    anomaly_columns = identity + [
+        "class0_precision", "class0_recall", "class0_f1",
+        "anomaly_precision", "anomaly_recall", "anomaly_f1",
+        "post_change_false_anomaly_rate",
+    ]
+    drift_columns = identity + [
+        "drift_detected", "detection_delay_sequences",
+        "false_drift_alarms_per_1000_pre_change_sequences",
+    ]
+    anomaly_report = paper[anomaly_columns]
+    drift_report = paper.loc[paper.scenario.isin(["B", "C"]), drift_columns]
+    anomaly_report.to_csv(shared_dir / "anomaly_detection_results.csv", index=False)
+    drift_report.to_csv(shared_dir / "drift_detection_results.csv", index=False)
+
+    print("\n" + "=" * 78)
+    print(f"FINAL ANOMALY DETECTION RESULTS — {args.dataset_name}")
+    print("Class 0 = Normal; Class 1 = Anomaly; P = Precision; R = Recall")
+    ad_display = anomaly_report.drop(columns=["split_protocol", "scenario_name"]).rename(columns={
+        "class0_precision": "P0", "class0_recall": "R0", "class0_f1": "F1_0",
+        "anomaly_precision": "P1", "anomaly_recall": "R1", "anomaly_f1": "F1_1",
+        "post_change_false_anomaly_rate": "Post-change FPR",
+    })
+    print(ad_display.to_string(index=False, float_format=lambda x: f"{x:.4f}", na_rep="N/A"))
+    print("\n" + "=" * 78)
+    print(f"FINAL DRIFT DETECTION RESULTS — {args.dataset_name}")
+    if drift_report.empty:
+        print("No drift scenarios selected (Experiment A is anomaly-only).")
+    else:
+        dd_display = drift_report.drop(columns=["split_protocol", "scenario_name"]).rename(columns={
+            "drift_detected": "Detected", "detection_delay_sequences": "Delay (seq.)",
+            "false_drift_alarms_per_1000_pre_change_sequences": "FA/1000",
+        })
+        print(dd_display.to_string(index=False, float_format=lambda x: f"{x:.4f}", na_rep="N/A"))
+    print("N/A = not applicable or undefined; an undetected drift has no detection delay.")
+
+    save_json(
+        shared_dir / "model_configuration.json",
+        {
+            "learning_paradigm": (
+                "semi-supervised one-class training with self-supervised "
+                "multi-head temporal prediction"
+                if args.normal_only_training
+                else
+                "self-supervised multi-head temporal prediction"
+            ),
+            "normal_only_training": bool(args.normal_only_training),
+            "train_normal_sequence_count": int(len(normal_train_ids)),
+            "train_excluded_anomalous_sequence_count": int(len(anomalous_train_ids)),
+            "architecture": (
+                "Template-ID embedding + frozen MiniLM + Time2Vec "
+                "-> Attention-GRU -> template/semantic/time heads"
+            ),
+            "template_vocab_size": len(vocabulary),
+            "template_embedding_dim": args.template_embed_dim,
+            "semantic_embedding_dim": semantic_dim,
+            "time_embedding_dim": args.time_embed_dim,
+            "gru_hidden": args.hidden_dim,
+            "gru_layers": args.gru_layers,
+            "loss_weights": {
+                "template": args.template_loss_weight,
+                "semantic": args.semantic_loss_weight,
+                "time": args.time_loss_weight,
+            },
+            "anomaly_score_weights": {
+                "template": args.anomaly_template_weight,
+                "semantic": args.anomaly_semantic_weight,
+                "time": args.anomaly_time_weight,
+            },
+            "anomaly_threshold": anomaly_threshold_info,
+            "critical_anomaly_threshold": {
+                "quantile": args.critical_anomaly_quantile,
+                "threshold": critical_anomaly_threshold,
+                "purpose": (
+                    "Protect extreme anomalies from drift override in B/C"
+                ),
+            },
+            "evaluation_v2_final": {
+                "binary_metrics_per_class": ["precision", "recall", "f1"],
+                "common_post_change_metric": "post_change_false_anomaly_rate",
+                "drift_metrics": ["drift_detected", "detection_delay_sequences",
+                    "false_drift_alarms_per_1000_pre_change_sequences"],
+                "secondary_gradual_metric": "normalized_detection_delay",
+                "undefined_metrics": "null/empty; never interpreted as zero",
+            },
+            "drift_detector": {
+                "type": "multi_signal_semantic_template_time",
+                "non_adaptive_reference": "rolling comparison, no persistent reference update",
+                "adaptive_reference": "explicit exponential update on confirmed drift",
+                "inference_unit": "completed_sequence",
+                "score_weights": {
+                    "semantic": args.drift_semantic_weight,
+                    "template": args.drift_template_weight,
+                    "time": args.drift_time_weight,
+                },
+                "thresholds": {
+                    "composite": drift_threshold,
+                    "semantic": semantic_drift_threshold,
+                    "template": template_drift_threshold,
+                    "time": time_drift_threshold,
+                },
+                "threshold_quantile": selected_drift_quantile,
+                "component_threshold_quantile": selected_component_quantile,
+                "min_component_agreement": selected_component_agreement,
+                "reference_window": effective_ref,
+                "recent_window": effective_recent,
+                "persistence": selected_persistence,
+                "min_coherence": selected_min_coherence,
+                "selection_source": "validation_drift_development_only",
+                "adapt_alpha": args.adapt_alpha,
+            },
+            "val_unknown_template_rate": val_unk_rate,
+            "test_unknown_template_rate": test_unk_rate,
+        },
+    )
+
+    print("\n" + "=" * 78)
+    print(f"DONE. Protocol={args.split_protocol.upper()} | Results: {out_root.resolve()}")
+    print(
+        "Selected input PKLs were read-only during model/evaluation."
+    )
+    print("=" * 78)
+
+
+# ============================================================================
+# 14) CLI
+# ============================================================================
+
+def parser():
+    p=argparse.ArgumentParser(description="Chronological PKL V2 Final")
+    p.add_argument("--config", default="config/chronological_v3.yaml")
+    p.add_argument("--dataset", default=None)
+    p.add_argument("--dataset-root", default=None, help="Absolute datasets folder or path relative to current directory")
+    p.add_argument("--experiment",choices=["A","B","C","all"],default=None)
+    p.add_argument("--stage",choices=["check","run"],default="run")
+    p.add_argument("--check-leakage-only",action="store_true")
+    return p
+
+
+def validate_args(args) -> None:
+    if not (0.5 < args.train_internal_ratio < 1.0):
+        raise ValueError(
+            "training.train_internal_ratio must be between 0.5 and 1.0"
+        )
+
+    if args.window_size < 1:
+        raise ValueError(
+            "training.window_size must be >= 1"
+        )
+
+    if not isinstance(args.normal_only_training, bool):
+        raise ValueError(
+            "training.normal_only must be true or false"
+        )
+
+    if not (0.0 < args.topk_fraction <= 1.0):
+        raise ValueError(
+            "anomaly.topk_fraction must be in (0,1]"
+        )
+
+    if args.anomaly_threshold_method not in {
+        "mad",
+        "quantile",
+    }:
+        raise ValueError(
+            "anomaly.threshold_method must be mad or quantile"
+        )
+
+    if (
+        args.anomaly_threshold_method == "quantile"
+        and not (0.5 < args.anomaly_quantile < 1.0)
+    ):
+        raise ValueError(
+            "anomaly.threshold_quantile must be in (0.5,1)"
+        )
+
+    if args.anomaly_mad_k <= 0:
+        raise ValueError(
+            "anomaly.mad_k must be > 0"
+        )
+
+    if not (0.5 < args.critical_anomaly_quantile < 1.0):
+        raise ValueError(
+            "anomaly.critical_threshold_quantile must be in (0.5,1)"
+        )
+
+    if (
+        args.anomaly_threshold_method == "quantile"
+        and args.critical_anomaly_quantile <= args.anomaly_quantile
+    ):
+        raise ValueError(
+            "critical_threshold_quantile must be greater than threshold_quantile"
+        )
+
+    for name, value in [
+        ("loss.template", args.template_loss_weight),
+        ("loss.semantic", args.semantic_loss_weight),
+        ("loss.time", args.time_loss_weight),
+        (
+            "anomaly.score_weights.template",
+            args.anomaly_template_weight,
+        ),
+        (
+            "anomaly.score_weights.semantic",
+            args.anomaly_semantic_weight,
+        ),
+        (
+            "anomaly.score_weights.time",
+            args.anomaly_time_weight,
+        ),
+    ]:
+        if value < 0:
+            raise ValueError(
+                f"{name} must be >= 0"
+            )
+
+    if not (
+        0.5
+        < args.drift_quantile
+        < 1.0
+    ):
+        raise ValueError(
+            "drift.threshold_quantile must be in (0.5,1)"
+        )
+
+    if not (
+        0.0
+        <= args.gradual_low
+        < args.gradual_high
+        <= 1.0
+    ):
+        raise ValueError(
+            "Require 0 <= controlled_drift.gradual_low "
+            "< controlled_drift.gradual_high <= 1"
+        )
+
+    if args.persistence < 1:
+        raise ValueError(
+            "drift.persistence must be >= 1"
+        )
+
+    for name, value in [
+        ("drift.score_weights.semantic", args.drift_semantic_weight),
+        ("drift.score_weights.template", args.drift_template_weight),
+        ("drift.score_weights.time", args.drift_time_weight),
+    ]:
+        if value < 0:
+            raise ValueError(f"{name} must be >= 0")
+
+    if (
+        args.drift_semantic_weight
+        + args.drift_template_weight
+        + args.drift_time_weight
+        <= 0
+    ):
+        raise ValueError(
+            "drift.score_weights must sum to > 0"
+        )
+
+    if not (0.5 < args.drift_component_quantile < 1.0):
+        raise ValueError(
+            "drift.component_threshold_quantile must be in (0.5,1)"
+        )
+
+    if args.drift_min_component_agreement not in {1, 2, 3}:
+        raise ValueError(
+            "drift.min_component_agreement must be 1, 2, or 3"
+        )
+
+    if not (0.2 <= args.validation_calibration_fraction <= 0.8):
+        raise ValueError(
+            "validation.calibration_fraction must be between 0.2 and 0.8"
+        )
+
+    for q in (
+        list(args.tune_combined_quantiles)
+        + list(args.tune_component_quantiles)
+    ):
+        if not (0.5 < q < 1.0):
+            raise ValueError(
+                "All validation drift tuning quantiles must be in (0.5,1)"
+            )
+
+    if not args.tune_component_agreements:
+        raise ValueError(
+            "validation.drift_tuning.min_component_agreement cannot be empty"
+        )
+    if any(x not in {1, 2, 3} for x in args.tune_component_agreements):
+        raise ValueError(
+            "Validation component agreement values must be 1, 2, or 3"
+        )
+    if any(x < 1 for x in args.tune_persistences):
+        raise ValueError(
+            "Validation persistence values must be >= 1"
+        )
+
+
+
+
+def main():
+    cli=parser().parse_args()
+    cfg=load_yaml_config(cli.config)
+    if cli.dataset_root:
+        cfg["datasets"]["root"]=str(Path(cli.dataset_root).resolve())
+    apply_yaml_globals(cfg)
+    requested=cli.dataset or cfg["runtime"].get("dataset","BGL")
+    selected=available_datasets(cfg) if requested=="all" else [requested]
+    args_list=[]
+    for dataset in selected:
+        args=config_to_args(cfg,dataset,cli.config,"chronological",cli.experiment)
+        if args.experiment != "A":
+            raise ValueError("V3 anomaly-development release supports Experiment A only. Keep V2 for B/C until integration.")
+        args.v3_anomaly_only = True
+        settings = cfg.get("anomaly_v3", {})
+        args.v3_budget = int(settings.get("anomaly_budget_per_subset", 20))
+        args.v3_min_anom = int(settings.get("minimum_anomalies_per_subset", 5))
+        args.v3_target_fpr = float(settings.get("target_fpr", .05))
+        validate_args(args)
+        preflight_node_id_leakage_check(args)
+        args_list.append(args)
+    if cli.stage=="check" or cli.check_leakage_only:
+        return
+    for args in args_list:
+        run(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+V3 checks (local synthetic, CPU, mock encoder)
+Python compilation: passed
+V3 synthetic BGL/HDFS end-to-end: passed
+SC unavailable and aggregation tests: passed
+Legacy controlled scenario invariant tests: passed
+Actual HDFS/BGL/TH/SP, GPU and real MiniLM: not tested
