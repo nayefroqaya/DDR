@@ -241,6 +241,81 @@ def attach_hdfs_sequence_labels(df: pd.DataFrame, dataset_dir: Path, cfg: dict) 
     }
 
 
+def exclude_hdfs_missing_timestamp_blocks(work: pd.DataFrame, ordered: pd.DataFrame):
+    """Exclude entire blocks with any unparsed timestamp before partitioning.
+
+    SourceRowId and EventOrder are preserved (gaps are intentional). Counts
+    distinguish raw source events from block-event memberships after extraction.
+    Labels are used only for the descriptive audit, never the exclusion rule.
+    """
+    if work.empty or ordered["_ParsedTimestamp"].notna().sum() == 0:
+        raise ValueError("HDFS has no usable parsed timestamps; refusing source-order fallback")
+    ids = work["Node_block_id"]
+    if ids.isna().any():
+        raise ValueError("HDFS has null block IDs")
+    bad = work["_ParsedTimestamp"].isna()
+    bad_ids = set(ids[bad].unique())
+    removed_mask = ids.isin(bad_ids)
+    removed = work.loc[removed_mask]
+    if removed.empty:
+        manifest = pd.DataFrame(columns=["Node_block_id", "n_events", "n_missing_timestamps", "BinaryLabel", "reason"])
+    else:
+        manifest = (removed.assign(_MissingTimestamp=removed["_ParsedTimestamp"].isna())
+                    .groupby("Node_block_id", sort=False)
+                    .agg(n_events=("SourceRowId", "size"),
+                         n_missing_timestamps=("_MissingTimestamp", "sum"),
+                         BinaryLabel=("_SequenceBinaryLabel", "first"))
+                    .reset_index())
+        manifest["reason"] = "missing_or_unparsed_timestamp"
+    retained = work.loc[~removed_mask].copy() if bad_ids else work
+    if retained.empty or retained["_ParsedTimestamp"].isna().any():
+        raise ValueError("HDFS timestamp exclusion left no usable events or unresolved timestamps")
+    if retained["Node_block_id"].isin(bad_ids).any():
+        raise RuntimeError("An excluded HDFS block survived timestamp filtering")
+    raw_bad = ordered.loc[ordered["_ParsedTimestamp"].isna(), "SourceRowId"].nunique()
+    raw_bad_with_block = work.loc[bad, "SourceRowId"].nunique()
+    labels = manifest["BinaryLabel"]
+    before_ids = int(ids.nunique())
+    retained_ids = int(retained["Node_block_id"].nunique())
+    stats = {
+        "policy": "exclude_whole_blocks_with_missing_or_unparsed_timestamps_before_split",
+        "raw_source_events_before_extraction": int(len(ordered)),
+        "raw_source_events_missing_or_unparsed_timestamp": int(raw_bad),
+        "missing_timestamp_source_events_with_block_id": int(raw_bad_with_block),
+        "missing_timestamp_source_events_without_block_id": int(raw_bad - raw_bad_with_block),
+        "block_event_rows_before_filter": int(len(work)),
+        "unique_source_events_before_filter": int(work["SourceRowId"].nunique()),
+        "sequences_before_filter": before_ids,
+        "excluded_sequences": int(len(bad_ids)),
+        "excluded_normal_sequences": int(labels.eq(0).sum()),
+        "excluded_anomaly_sequences": int(labels.eq(1).sum()),
+        "excluded_unknown_label_sequences": int((~labels.isin([0, 1])).sum()),
+        "excluded_block_event_rows": int(len(removed)),
+        "unique_source_events_in_excluded_blocks": int(removed["SourceRowId"].nunique()),
+        "retained_block_event_rows": int(len(retained)),
+        "retained_unique_source_events": int(retained["SourceRowId"].nunique()),
+        "retained_sequences_before_boundary_purge": retained_ids,
+        "excluded_sequence_fraction": float(len(bad_ids) / before_ids),
+        "retained_missing_timestamps": int(retained["_ParsedTimestamp"].isna().sum()),
+        "all_sequences_accounted_for": bool(before_ids == len(bad_ids) + retained_ids),
+        "all_block_event_rows_accounted_for": bool(len(work) == len(removed) + len(retained)),
+    }
+    if not stats["all_sequences_accounted_for"] or not stats["all_block_event_rows_accounted_for"]:
+        raise RuntimeError("HDFS timestamp exclusion accounting failed")
+    return retained, manifest, stats
+
+
+def required_fields_audit(parts: Dict[str, pd.DataFrame]) -> dict:
+    required = ["Node_block_id", "EventTemplate", "_ParsedTimestamp", "BinaryLabel", "SourceRowId", "EventOrder"]
+    result = {}
+    for name, df in parts.items():
+        missing = [c for c in required if c not in df.columns]
+        nulls = {c: int(df[c].isna().sum()) for c in required if c in df.columns}
+        result[name] = {"rows": int(len(df)), "missing_columns": missing, "null_counts": nulls,
+                        "passed": bool(not df.empty and not missing and not any(nulls.values()))}
+    return {"splits": result, "passed": all(v["passed"] for v in result.values())}
+
+
 def source_boundaries(n: int, ratios: Sequence[float]) -> Tuple[int, int]:
     if len(ratios) != 3 or not np.isclose(sum(ratios), 1.0):
         raise ValueError("split_ratios must sum to 1")
@@ -474,10 +549,15 @@ def prepare(dataset: str, cfg: dict, source_override: Optional[str], output_over
     ordered, order_meta = build_order_columns(raw, cfg)
     ordered, label_meta = attach_event_labels(ordered, cfg)
     extra = {}
+    timestamp_exclusion_manifest = None
 
     if family == "HDFS":
         work, block_meta = extract_hdfs_block_ids(ordered, cfg)
         work, hdfs_label_meta = attach_hdfs_sequence_labels(work, source_csv.parent, cfg)
+        work, timestamp_exclusion_manifest, timestamp_exclusion = exclude_hdfs_missing_timestamp_blocks(work, ordered)
+        extra["hdfs_timestamp_exclusion"] = timestamp_exclusion
+        print("[HDFS TIMESTAMP EXCLUSION]")
+        print(json.dumps(timestamp_exclusion, indent=2))
         parts, manifest, split_meta = split_hdfs(work, cfg)
         extra.update(block_meta)
         extra.update(hdfs_label_meta)
@@ -485,6 +565,9 @@ def prepare(dataset: str, cfg: dict, source_override: Optional[str], output_over
         parts, manifest, split_meta = split_fixed_window_family(ordered, dataset, cfg)
 
     parts = {k: clean_for_output(v) for k, v in parts.items()}
+    required_audit = required_fields_audit(parts)
+    if not required_audit["passed"]:
+        raise RuntimeError(f"REQUIRED FIELDS FAILED: {required_audit}")
     overlap = split_overlap_audit(parts)
     temporal = temporal_audit(parts)
     caldev = validation_calibration_audit(parts["val"], float((cfg.get("validation", {}) or {}).get("calibration_fraction", 0.50)))
@@ -500,6 +583,8 @@ def prepare(dataset: str, cfg: dict, source_override: Optional[str], output_over
         df.to_pickle(output_dir / f"{split_name}_df.pkl")
         df.to_pickle(output_dir / f"{split_name}.pkl")
 
+    if timestamp_exclusion_manifest is not None:
+        timestamp_exclusion_manifest.to_csv(output_dir / "excluded_missing_timestamp_blocks.csv", index=False)
     manifest.to_csv(output_dir / "chronological_sequence_manifest.csv", index=False)
     manifest[manifest["split"] == "purged"].to_csv(output_dir / "purged_boundary_sequences.csv", index=False)
 
@@ -510,7 +595,7 @@ def prepare(dataset: str, cfg: dict, source_override: Optional[str], output_over
         "output_dir": str(output_dir),
         "source": {**order_meta, **label_meta, **extra},
         "split": split_meta,
-        "integrity": {"overlap": overlap, "temporal": temporal, "validation_calibration_development": caldev},
+        "integrity": {"required_fields": required_audit, "overlap": overlap, "temporal": temporal, "validation_calibration_development": caldev},
         "stats": {k: sequence_stats(v) for k, v in parts.items()},
     }
     (output_dir / "chronological_split_audit.json").write_text(json.dumps(audit, indent=2, default=str), encoding="utf-8")
@@ -534,12 +619,15 @@ def audit_only(dataset: str, cfg: dict, output_override: Optional[str]) -> Path:
         parts[split] = pd.read_pickle(path)
 
     result = {
+        "required_fields": required_fields_audit(parts),
         "overlap": split_overlap_audit(parts),
         "temporal": temporal_audit(parts),
         "validation_calibration_development": validation_calibration_audit(parts["val"], float((cfg.get("validation", {}) or {}).get("calibration_fraction", 0.50))),
         "stats": {k: sequence_stats(v) for k, v in parts.items()},
     }
     print(json.dumps(result, indent=2))
+    if not result["required_fields"]["passed"]:
+        raise RuntimeError("Required fields audit failed")
     if not result["overlap"]["passed"]:
         raise RuntimeError("Overlap detected")
     if not result["temporal"]["strict_train_before_val_before_test"]:
