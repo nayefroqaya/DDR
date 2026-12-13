@@ -12,7 +12,7 @@ p.add_argument("--root", default="results_track_s")
 a = p.parse_args()
 parts = []
 for f in sorted(Path(a.root).glob("*/results_summary.csv")):
-    d = pd.read_csv(f, index_col=0)
+    d = pd.read_csv(f)
     d.insert(0, "dataset", f.parent.name)
     parts.append(d)
 if not parts:
@@ -20,7 +20,7 @@ if not parts:
 t = pd.concat(parts)
 fmt = lambda m, s: f"{m:.3f}" + ("" if pd.isna(s) else f" ± {s:.3f}")  # noqa: E731
 out = pd.DataFrame({
-    "dataset": t["dataset"], "method": t.index, "seeds": t["n_seeds"],
+    "dataset": t["dataset"], "method": t["method"], "threshold": t.get("threshold_rule", ""), "seeds": t["n_seeds"],
     "P": [fmt(m, s) for m, s in zip(t.precision_mean, t.precision_std)],
     "R": [fmt(m, s) for m, s in zip(t.recall_mean, t.recall_std)],
     "F1": [fmt(m, s) for m, s in zip(t.f1_mean, t.f1_std)],

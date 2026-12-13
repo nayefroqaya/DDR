@@ -67,3 +67,9 @@ runtime:
 
 output:
   root: results_track_s
+
+threshold:
+  # val_f1_prior: maximise F1 at the TRAIN anomaly rate using validation TPR/FPR (robust to the
+  #               val/test anomaly-rate shift of chronological splits). val_f1: plain val-F1 max.
+  # Both are always reported; this one is used in the prediction files.
+  rule: val_f1_prior

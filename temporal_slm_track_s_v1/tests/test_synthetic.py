@@ -98,16 +98,24 @@ def test_pipeline(proj):
     R.main(["--config", cfgp, "--dataset", "SYN", "--stage", "run", "--device", "cpu"])
     out = proj / "results_track_s" / "SYN"
     res = pd.read_csv(out / "results_per_seed.csv")
-    summ = pd.read_csv(out / "results_summary.csv", index_col=0)
+    summ = pd.read_csv(out / "results_summary.csv")
+    assert {"val_f1", "val_f1_prior", "fixed"} == set(summ["threshold_rule"])
+    assert (out / "val_predictions_ours_seed0.csv").exists()
     expected = {"new_template", "count_lr", "count_rf", "count_hgb", "logrobust", "logformer", "ours",
                 "logrobust_ens2", "logformer_ens2", "ours_ens2"}
     assert expected <= set(res["method"]), set(res["method"])
-    assert len(res[res.method == "ours"]) == 2
+    assert len(res[res.method == "ours"]) == 4  # 2 seeds x 2 threshold rules
     pred = pd.read_csv(out / "test_predictions_ours_seed0.csv")
     assert pred["Node_block_id"].str.startswith("te_").all() and len(pred) == 200
     best = summ["f1_mean"].max()
     assert best > 0.8, summ["f1_mean"]
-    print(summ[["n_seeds", "precision_mean", "recall_mean", "f1_mean", "auprc_mean"]].round(3).to_string())
+    print(summ[["method", "threshold_rule", "n_seeds", "precision_mean", "recall_mean", "f1_mean", "auprc_mean"]].round(3).to_string(index=False))
+    import subprocess
+    r = subprocess.run([sys.executable, "-I", str(ROOT / "src" / "diagnose.py"), "--dir", str(out), "--method", "ours", "--seed", "0", "--oracle"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    print(r.stdout)
+    r = subprocess.run([sys.executable, "-I", str(ROOT / "src" / "collect.py"), "--root", str(proj / "results_track_s")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
     # parse-free path
     R.main(["--config", cfgp, "--dataset", "SYN", "--stage", "run", "--device", "cpu",
             "--message-source", "content_masked", "--methods", "new_template", "count_lr", "--seeds", "0"])

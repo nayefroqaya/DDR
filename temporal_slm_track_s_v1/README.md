@@ -64,6 +64,12 @@ cached in `cache_embeddings/`.
   "Unseen message" and "nearest train message" features compare only with TRAIN.
 - The sequence label is the max of the event labels (same as before). Test predictions are
   written in completion order.
+- Two validation threshold rules are always reported (column `threshold_rule`):
+  `val_f1_prior` (default, used in the prediction files) maximises the F1 expected at the TRAIN
+  anomaly rate, computed from validation TPR/FPR, so it does not break when validation is much more
+  or less anomaly-dense than test. `val_f1` is plain max F1 on validation. In chronological splits
+  the anomaly rate moves a lot between periods, and plain `val_f1` can sit too low: high recall
+  with many false alarms.
 - Thresholds are never picked on test. `new_template` uses its fixed classic rule (any message
   not seen in train means anomaly).
 
@@ -95,7 +101,18 @@ re-implementations, and cite the published numbers separately as context.
 - `training_<method>_seed<k>.json`: per-epoch loss and validation AUPRC.
 - `ALL_RESULTS.csv` (from `src/collect.py`): one table for every dataset.
 
-## 6. Tests
+## 6. Diagnosing a run
+
+```bash
+python src/diagnose.py --dir results_track_s/BGL --method ours --seed 0
+```
+
+This prints train/val/test anomaly rates, score quantiles for normal vs anomalous windows, both
+thresholds with val and test P/R/F1/FPR, and where the false alarms fall across the test period.
+`--oracle` adds the best F1 a test-picked threshold could reach. That is an upper bound for
+analysis only, never a result.
+
+## 7. Tests
 
 ```bash
 python tests/test_synthetic.py
@@ -106,7 +123,7 @@ audit (it must reject shared IDs and broken event order), check-only mode, every
 end, seed ensembles, prediction files and the parse-free path. They do not test real MiniLM,
 GPU or your datasets.
 
-## 7. What to send back after the first run
+## 8. What to send back after the first run
 
 Send `ALL_RESULTS.csv` and the four `preflight_audit.json` files. If a dataset has very few
 validation anomalies (Thunderbird often does), the preflight warns you. That is the first thing

@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data as D  # noqa: E402
 import features as F  # noqa: E402
 import models as M  # noqa: E402
-from metrics import best_f1_threshold, binary_metrics  # noqa: E402
+from metrics import best_f1_threshold, binary_metrics, prior_f1_threshold  # noqa: E402
 
 NEURAL = ("logrobust", "logformer", "ours")
 SEEDLESS = ("new_template", "count_lr")
@@ -188,18 +188,32 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     tens = {}
     rows, store = [], {}
 
+    prior = float(ys["train"].mean())          # TRAIN anomaly rate: known before validation/test
+    main_rule = args.threshold_rule or cfg.get("threshold", {}).get("rule", "val_f1_prior")
+
     def record(method, seed, pv, pt, extra=None, fixed_thr=None):
-        thr, vf1 = (fixed_thr, float("nan")) if fixed_thr is not None else best_f1_threshold(ys["val"], pv, 0.5)
-        m = binary_metrics(ys["test"], pt, thr)
-        vm = binary_metrics(ys["val"], pv, thr)
-        rows.append({"dataset": ds, "method": method, "seed": seed, **m,
-                     "val_f1": vm["f1"], "val_auprc": vm["auprc"], **(extra or {})})
+        if fixed_thr is not None:
+            rules = {"fixed": fixed_thr}
+        else:
+            rules = {"val_f1_prior": prior_f1_threshold(ys["val"], pv, prior, 0.5)[0],
+                     "val_f1": best_f1_threshold(ys["val"], pv, 0.5)[0]}
+        tag = f"{method}_seed{seed}"
+        for rule, thr in rules.items():
+            m = binary_metrics(ys["test"], pt, thr)
+            vm = binary_metrics(ys["val"], pv, thr)
+            rows.append({"dataset": ds, "method": method, "threshold_rule": rule, "seed": seed, **m,
+                         "val_precision": vm["precision"], "val_recall": vm["recall"], "val_f1": vm["f1"],
+                         "val_fpr": vm["fpr"], "val_auprc": vm["auprc"], **(extra or {})})
+            log(f"  -> {method} seed={seed} [{rule}]: P={m['precision']:.3f} R={m['recall']:.3f} "
+                f"F1={m['f1']:.3f} FPR={m['fpr']:.4f} AUPRC={m['auprc']:.3f} (thr={thr:.4g})")
+        thr = rules.get(main_rule, next(iter(rules.values())))
         pd.DataFrame({"Node_block_id": seqs["test"].ids, "label": ys["test"], "score": pt,
                       "prediction": (pt >= thr).astype(int), "completion_time": seqs["test"].last_time}
-                     ).to_csv(out / f"test_predictions_{method}_seed{seed}.csv", index=False)
+                     ).to_csv(out / f"test_predictions_{tag}.csv", index=False)
+        pd.DataFrame({"Node_block_id": seqs["val"].ids, "label": ys["val"], "score": pv,
+                      "completion_time": seqs["val"].last_time}
+                     ).to_csv(out / f"val_predictions_{tag}.csv", index=False)
         store.setdefault(method, []).append((pv, pt))
-        log(f"  -> {method} seed={seed}: P={m['precision']:.3f} R={m['recall']:.3f} F1={m['f1']:.3f} "
-            f"AUPRC={m['auprc']:.3f} (thr={thr:.4g})")
         pd.DataFrame(rows).to_csv(out / "results_per_seed.csv", index=False)
 
     for method in methods:
@@ -236,15 +250,19 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
 
     res = pd.DataFrame(rows)
     metr = ["precision", "recall", "f1", "macro_f1", "fpr", "auroc", "auprc"]
-    summ = res.groupby("method", sort=False)[metr].agg(["mean", "std"])
+    g = res.groupby(["method", "threshold_rule"], sort=False)
+    summ = g[metr].agg(["mean", "std"])
     summ.columns = [f"{a}_{b}" for a, b in summ.columns]
-    summ.insert(0, "n_seeds", res.groupby("method", sort=False).size())
-    summ.to_csv(out / "results_summary.csv")
+    summ.insert(0, "n_seeds", g.size())
+    summ = summ.reset_index()
+    summ.to_csv(out / "results_summary.csv", index=False)
     D.save_json(out / "run_info.json", {"config": cfg, "args": vars(args), "device": device,
                                         "torch": torch.__version__, "python": platform.python_version(),
-                                        "protocol": "train=fit, val=early stop + threshold, test=scored once"})
-    log("\n" + summ[["n_seeds", "precision_mean", "recall_mean", "f1_mean", "f1_std", "auprc_mean"]]
-        .round(4).to_string())
+                                        "protocol": "train=fit, val=early stop + threshold, test=scored once",
+                                        "main_threshold_rule": main_rule, "train_prevalence": prior})
+    log(f"train prevalence={prior:.4f} val={ys['val'].mean():.4f} test={ys['test'].mean():.4f}")
+    log("\n" + summ[["method", "threshold_rule", "n_seeds", "precision_mean", "recall_mean", "f1_mean", "f1_std", "auprc_mean"]]
+        .round(4).to_string(index=False))
 
 
 def main(argv=None) -> None:
@@ -258,6 +276,8 @@ def main(argv=None) -> None:
     p.add_argument("--dataset-root", default=None)
     p.add_argument("--output-root", default=None)
     p.add_argument("--message-source", choices=["template", "content_masked"], default=None)
+    p.add_argument("--threshold-rule", choices=["val_f1_prior", "val_f1"], default=None,
+                   help="rule used for the prediction files (both rules are always reported)")
     p.add_argument("--encoder", default=None, help="override encoder name ('mock' for tests)")
     args = p.parse_args(argv)
     cfg = yaml.safe_load(Path(args.config).read_text())

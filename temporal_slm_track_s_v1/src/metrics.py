@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
-from sklearn.metrics import average_precision_score, precision_recall_curve, roc_auc_score
+from sklearn.metrics import average_precision_score, precision_recall_curve, roc_auc_score, roc_curve
 
 
 def best_f1_threshold(y: np.ndarray, score: np.ndarray, fallback: float) -> tuple[float, float]:
@@ -13,6 +13,24 @@ def best_f1_threshold(y: np.ndarray, score: np.ndarray, fallback: float) -> tupl
     f = 2 * p[:-1] * r[:-1] / np.clip(p[:-1] + r[:-1], 1e-12, None)
     i = int(np.nanargmax(f))
     return float(t[i]), float(f[i])
+
+
+def prior_f1_threshold(y: np.ndarray, score: np.ndarray, prior: float, fallback: float) -> tuple[float, float]:
+    """Prevalence-robust threshold from VALIDATION.
+
+    Uses only validation TPR(t) and FPR(t) (which do not depend on the anomaly rate) and
+    maximises the F1 expected at prevalence `prior` (the TRAIN anomaly rate, known before test):
+        F1(t) = 2*pi*TPR / (pi*TPR + (1-pi)*FPR + pi)
+    Plain val-F1 tuning puts the threshold too low when validation is more anomaly-dense than
+    test, which gives high recall but many false alarms.
+    """
+    if y.sum() == 0 or y.sum() == len(y) or not (0 < prior < 1):
+        return fallback, float("nan")
+    fpr, tpr, thr = roc_curve(y, score)
+    fpr, tpr, thr = fpr[1:], tpr[1:], thr[1:]  # drop the +inf point
+    f = 2 * prior * tpr / np.clip(prior * tpr + (1 - prior) * fpr + prior, 1e-12, None)
+    i = int(np.nanargmax(f))  # roc thresholds are decreasing: first max = highest threshold
+    return float(thr[i]), float(f[i])
 
 
 def binary_metrics(y: np.ndarray, score: np.ndarray, thr: float) -> dict:
