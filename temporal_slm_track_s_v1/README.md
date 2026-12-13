@@ -65,6 +65,16 @@ cached in `cache_embeddings/`.
 - The sequence label is the max of the event labels (same as before). Test predictions are
   written in completion order.
 - The threshold is the one with the best anomaly-class F1 on validation (`val_f1`).
+- Messages: `template_masked` (default) masks hex values and numbers that Drain left inside some
+  templates, so variants of one event (e.g. `iar 0x00544ea8` vs `iar 0x0023efec`) become one message.
+- Evidence-only scoring (`scoring.min_train_similarity: 0.9`, fixed in advance): an event can raise
+  an alarm only if its message is the same as, or a near-paraphrase of, a TRAIN message. On BGL two
+  periodic status lines (`... microseconds spent in the rbs signal handler ...`,
+  `... total interrupts. ... critical input interrupts ...`) first appear in the test period, in
+  nearly every normal test window. They never appear in train or val, and their wording looks like
+  errors, so a supervised model guesses wrong on them. With no labelled evidence, they should not
+  decide the label. Rows `ours__max_event_tau<x>` show the sensitivity to this value; `ours__max_event`
+  is the same model with no abstention.
 - Novelty is NOT used by default. On BGL, new messages in the train period are mostly the new
   error types of anomaly bursts, while in the test period they are mostly normal messages after
   system changes, so "new" flips meaning over time. `ours_nov` keeps it as an ablation, with

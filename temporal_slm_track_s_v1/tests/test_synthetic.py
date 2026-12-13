@@ -106,7 +106,7 @@ def test_pipeline(proj):
     assert "0 (normal)" in rep and "1 (anomaly)" in rep and "confusion matrix" in rep
     assert (out / "classification_reports_test.txt").exists()
     expected = {"new_template", "count_lr", "count_rf", "count_hgb", "logrobust", "logformer", "ours",
-                "logrobust_ens2", "logformer_ens2", "ours_ens2", "ours_winhead", "ours_winhead_ens2", "ours_nov"}
+                "logrobust_ens2", "logformer_ens2", "ours_ens2", "ours__window", "ours__max_event", "ours__max_event_tau1.0", "ours__window_ens2", "ours_nov"}
     assert expected <= set(res["method"]), set(res["method"])
     assert len(res[res.method == "ours"]) == 2
     pred = pd.read_csv(out / "test_predictions_ours_seed0.csv")

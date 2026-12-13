@@ -67,20 +67,25 @@ def _to_device(t: dict, b: np.ndarray, win: np.ndarray, device):
 
 
 @torch.no_grad()
-def predict(model, t, win, device, bs=1024) -> dict:
-    """Returns {'window': window-head prob, 'max_event': max per-event prob (ours only)}."""
+def predict(model, t, win, device, taus=(), bs=1024) -> dict:
+    """{'window': window-head prob, 'max_event': max event prob,
+        'max_event_tau<x>': max over events whose message is similar (>= x) to a TRAIN message}."""
     model.eval()
-    w, e = [], []
+    out = {"window": []}
     for b in _batches(len(win), bs, False, None):
         x, _ = _to_device(t, b, win, device)
-        w.append(torch.sigmoid(model(*x)).float().cpu().numpy())
+        out["window"].append(torch.sigmoid(model(*x)).float().cpu().numpy())
         ev = getattr(model, "last_event_logits", None)
-        if ev is not None:
-            e.append(torch.sigmoid(ev.masked_fill(~x[2], -1e4)).max(1).values.float().cpu().numpy())
-    out = {"window": np.concatenate(w) if w else np.zeros(0)}
-    if e:
-        out["max_event"] = np.concatenate(e)
-    return out
+        if ev is None:
+            continue
+        p = torch.sigmoid(ev.float()).masked_fill(~x[2], 0.0)
+        out.setdefault("max_event", []).append(p.max(1).values.cpu().numpy())
+        if "nsim" in t:
+            ns = torch.as_tensor(t["nsim"][b][:, :p.shape[1]], device=p.device)
+            for tau in taus:
+                out.setdefault(f"max_event_tau{tau}", []).append(
+                    p.masked_fill(ns < tau, 0.0).max(1).values.cpu().numpy())
+    return {k: np.concatenate(v) if v else np.zeros(0) for k, v in out.items()}
 
 
 def event_supervision_available(seqs) -> tuple[bool, float]:
@@ -139,7 +144,9 @@ def train_neural(name, emb, tens, wins, ys, cfg, seed, device, use_events=False)
             if wait >= tr_cfg["patience"]:
                 break
     model.load_state_dict(best_state)
-    pv, pt = predict(model, tens["val"], wins["val"], device), predict(model, tens["test"], wins["test"], device)
+    taus = tuple(cfg.get("scoring", {}).get("report_taus", []))
+    pv = predict(model, tens["val"], wins["val"], device, taus)
+    pt = predict(model, tens["test"], wins["test"], device, taus)
     return pv, pt, {"history": hist, "best_val_auprc": best, "pos_weight": float(pw), "primary_score": primary,
                     "event_supervision": bool(use_events),
                     "params": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}
@@ -183,7 +190,7 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     out.mkdir(parents=True, exist_ok=True)
     cols, files = cfg["columns"], cfg["datasets"]["files"]
     source = args.message_source or cfg["message"]["source"]
-    if source != "template":
+    if source != "template_masked":
         out = out.parent / f"{ds}__{source}"; out.mkdir(parents=True, exist_ok=True)
 
     log(f"=== {ds} | {folder} | message source = {source}")
@@ -281,6 +288,8 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
             if key not in tens:
                 ml = cfg["sequence"]["max_len_compressed" if compressed else "max_len_raw"]
                 tens[key] = {k: F.pad_sequences(seqs[k], flags[k], ndist, ml, compressed) for k in D.SPLITS}
+                for v in tens[key].values():  # similarity of each event's message to its closest TRAIN message
+                    v["nsim"] = np.where(v["codes"] > 0, near[np.maximum(v["codes"] - 1, 0)], 1.0).astype(np.float32)
             t_in, w_in = tens[key], wins
             if method == "ours":  # default: novelty channels removed (new != anomalous after drift)
                 t_in = {k: {**v, "num": v["num"] * np.array([1, 1, 0, 0], np.float32)} for k, v in tens[key].items()}
@@ -292,10 +301,13 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
                 pv, pt, info = train_neural(method, emb, t_in, w_in, ys, cfg, s, device, use_ev)
                 D.save_json(out / f"training_{method}_seed{s}.json", info)
                 prim = info["primary_score"]
-                record(method, s, pv[prim], pt[prim], {"params": info["params"], "score": prim})
-                if prim != "window":  # same trained model, window-head score, for comparison only
-                    record(f"{method}_winhead", s, pv["window"], pt["window"], {"score": "window"})
-            for m_ in [method, f"{method}_winhead"]:
+                tau = cfg.get("scoring", {}).get("min_train_similarity")
+                main_key = f"max_event_tau{tau}" if prim == "max_event" and tau is not None else prim
+                record(method, s, pv[main_key], pt[main_key], {"params": info["params"], "score": main_key})
+                extra = [k for k in pv if k not in (main_key,)]
+                for k in extra:  # same trained model, other scores: reported for transparency
+                    record(f"{method}__{k}", s, pv[k], pt[k], {"score": k})
+            for m_ in [m for m in list(store) if m == method or m.startswith(method + "__")]:
                 if len(run_seeds) > 1 and m_ in store:  # seed ensemble, threshold again on VALIDATION
                     pv = np.mean([a_ for a_, _ in store[m_]], 0); pt = np.mean([b_ for _, b_ in store[m_]], 0)
                     record(f"{m_}_ens{len(run_seeds)}", -1, pv, pt)
@@ -332,7 +344,7 @@ def main(argv=None) -> None:
     p.add_argument("--device", default=None)
     p.add_argument("--dataset-root", default=None)
     p.add_argument("--output-root", default=None)
-    p.add_argument("--message-source", choices=["template", "content_masked"], default=None)
+    p.add_argument("--message-source", choices=["template", "template_masked", "content_masked"], default=None)
     p.add_argument("--encoder", default=None, help="override encoder name ('mock' for tests)")
     args = p.parse_args(argv)
     cfg = yaml.safe_load(Path(args.config).read_text())

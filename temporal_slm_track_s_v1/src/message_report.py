@@ -31,7 +31,7 @@ cfg = yaml.safe_load(Path(a.config).read_text())
 root = Path(a.config).resolve().parent.parent
 source = a.message_source or cfg["message"]["source"]
 folder = root / cfg["datasets"]["root"] / cfg["datasets"]["entries"][a.dataset]["folder"]
-res = root / cfg["output"]["root"] / (a.dataset if source == "template" else f"{a.dataset}__{source}")
+res = root / cfg["output"]["root"] / (a.dataset if source == "template_masked" else f"{a.dataset}__{source}")
 frames = {k: D.load_split(folder / cfg["datasets"]["files"][k]) for k in D.SPLITS}
 seqs, vocab = D.build_sequences(frames, cfg["columns"], cfg["labels"]["normal_values"], source)
 del frames

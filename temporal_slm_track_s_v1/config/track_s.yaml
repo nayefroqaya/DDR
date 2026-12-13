@@ -27,7 +27,7 @@ audit:
   min_val_anomalies: 5        # below this, warn: threshold falls back to 0.5
 
 message:
-  source: template            # template | content_masked (parse-free, avoids full-corpus Drain fit)
+  source: template_masked     # template_masked: Drain template with leftover hex/numbers masked | template | content_masked (parse-free)
 
 encoder:
   name: sentence-transformers/all-MiniLM-L6-v2   # frozen; 'mock' for CPU tests
@@ -69,6 +69,13 @@ runtime:
 
 output:
   root: results_track_s
+
+scoring:
+  # Evidence-only scoring (fixed a priori): an event can raise an alarm only if its message is
+  # the same as, or a near-paraphrase of (MiniLM cosine >= this value), a message seen in TRAIN.
+  # Messages with no labelled evidence (e.g. new periodic status lines) cannot raise alarms.
+  min_train_similarity: 0.9
+  report_taus: [0.8, 0.9, 0.95, 1.0]   # sensitivity rows (same trained model, no extra training)
 
 novelty:
   # causal: an event is "new" if its message never appeared in any earlier-completed window

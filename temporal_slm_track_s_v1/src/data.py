@@ -48,9 +48,10 @@ _MASKS = [
 
 def mask_content(text: str) -> str:
     """Parse-free normalisation (NeuralLog-style): mask variable fields, no fitted parser."""
-    t = str(text)
+    t = str(text).replace("<*>", "<V>")
     for rx, tok in _MASKS:
         t = rx.sub(tok, t)
+    t = re.sub(r"<(?:V|NUM|HEX|IP|PATH|BLK)>(?:[\s,]*<(?:V|NUM|HEX|IP|PATH|BLK)>)+", "<V>", t)  # merge runs
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -120,6 +121,10 @@ def _message_series(df: pd.DataFrame, cols: dict, source: str) -> pd.Series:
     c = cols["template"]
     if c not in df.columns:
         raise ValueError(f"Template column {c!r} missing. Available: {list(df.columns)[:30]}")
+    if source == "template_masked":  # Drain leaves hex/numbers in some templates: mask them
+        t = df[c].astype(str)
+        u = pd.Series(pd.unique(t))
+        return t.map(dict(zip(u, u.map(mask_content))))
     return df[c].astype(str)
 
 
