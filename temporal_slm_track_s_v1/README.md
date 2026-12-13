@@ -178,3 +178,9 @@ GPU or your datasets.
 Send `ALL_RESULTS.csv` and the four `preflight_audit.json` files. If a dataset has very few
 validation anomalies (Thunderbird often does), the preflight warns you. That is the first thing
 to look at if its F1 is unstable.
+
+## Without vs with drift adaptation
+`ours` = evidence filter tau 0.8, no drift adaptation; `ours__driftadapt` = same model and threshold plus
+drift detection and message reassignment. Both come from the same run, so no retraining is needed:
+
+    python src/adapt_compare.py --root results_track_s_abc --out results_track_s_abc/adaptation_comparison.csv

@@ -10,3 +10,5 @@ for DS in TH_1G SP_150MB_ratio HDFS BGL; do
       --output-root results_track_s_abc 2>&1 | tee logs/run_abc_${DS}.txt
 done
 $PY src/collect.py --root results_track_s_abc | tee logs/ALL_RESULTS_ABC.txt
+# Without vs with drift adaptation (no training; reads the results above)
+$PY src/adapt_compare.py --root results_track_s_abc --out results_track_s_abc/adaptation_comparison.csv | tee logs/ADAPTATION_COMPARISON.txt
