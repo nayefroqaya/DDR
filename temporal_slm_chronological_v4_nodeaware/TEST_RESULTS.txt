@@ -1,0 +1,9 @@
+V4 local verification (CPU, synthetic datasets, deterministic mock encoder)
+Python compilation: passed
+Synthetic BGL and HDFS end-to-end A-only: passed
+No cross-sequence transition, normal-fit reference IDs, 142 configurations: passed
+Persisted scorer replay and output consistency: passed
+Three-block validation, SC cap and insufficient-label path, NC independence from anomaly samples: passed
+Inherited controlled scenario invariant tests: passed
+Real BGL/HDFS/TH/SP, GPU and actual MiniLM: not tested
+V4 drift integration: not implemented

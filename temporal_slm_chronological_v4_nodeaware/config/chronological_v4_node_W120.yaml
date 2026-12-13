@@ -1,0 +1,166 @@
+project:
+  root: ..
+datasets:
+  root: ../datasets
+  files:
+    train: train_df.pkl
+    val: val_df.pkl
+    test: test_df.pkl
+  entries:
+    BGL:
+      enabled: true
+      split_modes:
+        chronological:
+          folder: BGL/BGL_Chrono_Node_W120
+          sequence_strategy: node_aware
+          sequence_window_size: 120
+    HDFS:
+      enabled: true
+      split_modes:
+        chronological:
+          folder: HDFS/4_HDFS_Chrono_Cleaned
+    TH_1G:
+      enabled: true
+      split_modes:
+        chronological:
+          folder: TH_1G/2_TH_1G_Chrono_Splitted_Datasets
+    SP_150MB_ratio:
+      enabled: true
+      split_modes:
+        chronological:
+          folder: SP_150MB_ratio/2_SP_150MB_ratio_Chrono_Splitted_Datasets
+columns:
+  id: Node_block_id
+  message: EventTemplate
+  timestamp: _ParsedTimestamp
+  label: BinaryLabel
+labels:
+  normal_values:
+  - '-'
+  - normal
+  - '0'
+  - '0.0'
+  - 'false'
+  - benign
+  - non-anomaly
+  - non_anomaly
+  - nonanomaly
+experiments:
+  A:
+    enabled: true
+    name: Original Benchmark
+    description: Original chronological test stream.
+  B:
+    enabled: false
+    name: Controlled Sudden Drift
+    description: Order-preserving semi-synthetic sudden log-format shift.
+  C:
+    enabled: false
+    name: Controlled Gradual Drift
+    description: Order-preserving semi-synthetic gradual log-format shift.
+model:
+  slm_name: sentence-transformers/all-MiniLM-L6-v2
+  template_embed_dim: 64
+  time_embed_dim: 16
+  gru_hidden: 256
+  gru_layers: 1
+  dropout: 0.1
+training:
+  normal_only: true
+  train_internal_ratio: 0.9
+  window_size: 10
+  batch_size: 256
+  embed_batch_size: 512
+  epochs: 30
+  patience: 5
+  learning_rate: 0.001
+  weight_decay: 1.0e-05
+  grad_clip: 5.0
+loss:
+  template: 0.6
+  semantic: 0.3
+  time: 0.1
+  label_smoothing: 0.05
+anomaly:
+  score_weights:
+    template: 0.8
+    semantic: 0.15
+    time: 0.05
+  topk_fraction: 0.05
+  threshold_method: quantile
+  threshold_quantile: 0.95
+  mad_k: 2.0
+  critical_threshold_quantile: 0.995
+drift:
+  threshold_quantile: 0.99
+  reference_window: 50
+  recent_window: 5
+  persistence: 2
+  min_coherence: 0.8
+  adapt_alpha: 0.1
+  score_weights:
+    semantic: 0.5
+    template: 0.35
+    time: 0.15
+  component_threshold_quantile: 0.99
+  min_component_agreement: 2
+controlled_drift:
+  template_prefix: 'Service activity: '
+  sudden_drift_label_window: 20
+  gradual_low: 0.3
+  gradual_high: 0.8
+  min_normal_sequences: 20
+runtime:
+  dataset: BGL
+  experiment: A
+  seed: 42
+  cpu_only: false
+output:
+  root: results_chronological_v4_node_W120
+  scenario_dataset_dir: scenario_datasets
+validation:
+  calibration_fraction: 0.5
+  drift_tuning:
+    combined_quantiles:
+    - 0.95
+    - 0.97
+    - 0.99
+    component_quantiles:
+    - 0.95
+    - 0.97
+    - 0.99
+    min_component_agreement:
+    - 1
+    - 2
+    min_coherence:
+    - 0.7
+    - 0.75
+    - 0.8
+    persistence:
+    - 2
+    - 3
+evaluation:
+  report_binary:
+  - precision
+  - recall
+  - f1
+  report_drift:
+  - detected
+  - detection_delay
+  - false_alarms_per_1000_pre_change
+  report_common_post_change:
+  - post_change_false_anomaly_rate
+  secondary_gradual:
+  - normalized_detection_delay
+anomaly_v4:
+  anomaly_budget_per_subset: 50
+  minimum_anomalies_per_subset: 5
+  target_fpr: 0.05
+  sc_fpr_cap: 0.1
+  validation_blocks: 3
+  prototype_counts:
+  - 10
+  - 20
+  - 50
+  projection_dim: 64
+  prototype_fit_cap: 100000
