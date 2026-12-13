@@ -78,6 +78,7 @@ drift_detection:            # experiments B/C only (label-free detector + adapta
   quantile: 1.0             # theta = this quantile of the clean-validation statistic + margin
   margin: 0.02
   map_taus: [0.7, 0.8, 0.9] # candidate mappings; chosen (or none) on VALIDATION B/C scenarios
+  signal_s_min: [0.9, 0.8, 0.7, 0.6]  # detector signal variants (plus plain novelty); chosen on VALIDATION B/C
 
 methods: [new_template, count_lr, count_rf, count_hgb, logrobust, logformer, ours]   # ablation: ours_nov
 seeds: [0, 1, 2, 3, 4]

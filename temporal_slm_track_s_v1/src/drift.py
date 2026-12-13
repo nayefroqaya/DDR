@@ -1,6 +1,6 @@
 """Label-free drift detection + adaptation for experiments B and C.
 
-Detector (causal, no labels):
+Detector (causal, no labels; signal variant chosen on VALIDATION B/C scenarios):
   * Windows are replayed in completion order. For each window, novelty = share of its events
     whose message was never seen before (TRAIN, then VALIDATION, then earlier test windows).
   * Jump statistic = mean novelty of the last `recent` windows minus the mean of the
@@ -20,12 +20,23 @@ from __future__ import annotations
 import numpy as np
 
 
-def novelty_signal(code_lists, known: np.ndarray) -> np.ndarray:
-    """known: bool per message, UPDATED in place as the stream is replayed."""
+def novelty_signal(code_lists, known: np.ndarray, near_sim: np.ndarray = None, s_min=None) -> np.ndarray:
+    """known: bool per message, UPDATED in place as the stream is replayed.
+
+    s_min=None : share of events whose message was never seen before.
+    s_min=x    : share of events whose message was never seen before AND is a close variant
+                 (cosine >= x) of a TRAIN message, i.e. a known event written in a new format.
+                 Genuinely new content (no close train message) does not count, so the natural
+                 arrival of new message types (e.g. BGL) does not drown the format-drift signal.
+    """
     out = np.zeros(len(code_lists), np.float64)
+    close = None if s_min is None else (near_sim >= s_min)
     for i, c in enumerate(code_lists):
         if len(c):
-            out[i] = float((~known[c]).mean())
+            new = ~known[c]
+            if close is not None:
+                new &= close[c]
+            out[i] = float(new.mean())
             known[c] = True
     return out
 
@@ -50,9 +61,9 @@ def alarms(stat: np.ndarray, theta: float, persistence: int) -> np.ndarray:
     return out
 
 
-def calibrate_theta(val_codes, seen_train: np.ndarray, cfg: dict) -> tuple[float, np.ndarray]:
+def calibrate_theta(val_codes, seen_train: np.ndarray, cfg: dict, near_sim=None, s_min=None) -> tuple[float, np.ndarray]:
     known = seen_train.copy()
-    sig = novelty_signal(val_codes, known)
+    sig = novelty_signal(val_codes, known, near_sim, s_min)
     st = jump_stat(sig, cfg["recent"], cfg["reference"])
     warm = cfg["recent"] + cfg["reference"]
     body = st[warm:] if len(st) > warm + 10 else st
@@ -60,11 +71,12 @@ def calibrate_theta(val_codes, seen_train: np.ndarray, cfg: dict) -> tuple[float
     return theta, known  # `known` = state after the validation stream
 
 
-def stream_alarms(prefix_codes, codes, start_known: np.ndarray, theta: float, cfg: dict) -> np.ndarray:
+def stream_alarms(prefix_codes, codes, start_known: np.ndarray, theta: float, cfg: dict,
+                  near_sim=None, s_min=None) -> np.ndarray:
     """Alarms for `codes`, with `prefix_codes` (e.g. the validation stream) replayed first as context."""
     known = start_known.copy()
-    s1 = novelty_signal(prefix_codes, known) if prefix_codes else np.zeros(0)
-    s2 = novelty_signal(codes, known)
+    s1 = novelty_signal(prefix_codes, known, near_sim, s_min) if prefix_codes else np.zeros(0)
+    s2 = novelty_signal(codes, known, near_sim, s_min)
     st = jump_stat(np.r_[s1, s2], cfg["recent"], cfg["reference"])
     return alarms(st, theta, cfg["persistence"])[len(s1):]
 
