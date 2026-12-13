@@ -305,8 +305,18 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
                 pv, pt, info = train_neural(method, emb, t_in, w_in, ys, cfg, s, device, use_ev)
                 D.save_json(out / f"training_{method}_seed{s}.json", info)
                 prim = info["primary_score"]
-                tau = cfg.get("scoring", {}).get("min_train_similarity")
-                main_key = f"max_event_tau{tau}" if prim == "max_event" and tau is not None else prim
+                tau = cfg.get("scoring", {}).get("min_train_similarity", "auto")
+                if prim != "max_event" or tau is None:
+                    main_key = prim
+                elif tau == "auto":  # choose the evidence filter on VALIDATION only (best val F1)
+                    cands = ["max_event"] + [f"max_event_tau{t}" for t in cfg["scoring"].get("report_taus", [])]
+                    val_f1 = {k: best_f1_threshold(ys["val"], pv[k], 0.5)[1] for k in cands if k in pv}
+                    order = {k: i for i, k in enumerate(val_f1)}  # ties -> the less restrictive filter
+                    main_key = max(val_f1, key=lambda k: (np.nan_to_num(val_f1[k], nan=-1), -order[k]))
+                    log(f"  validation F1 per scoring variant: { {k: round(v, 4) for k, v in val_f1.items()} } "
+                        f"-> using {main_key}")
+                else:
+                    main_key = f"max_event_tau{tau}"
                 record(method, s, pv[main_key], pt[main_key], {"params": info["params"], "score": main_key})
                 extra = [k for k in pv if k not in (main_key,)]
                 for k in extra:  # same trained model, other scores: reported for transparency

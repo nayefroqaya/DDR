@@ -72,10 +72,10 @@ output:
   root: results_track_s
 
 scoring:
-  # Evidence-only scoring (fixed a priori): an event can raise an alarm only if its message is
-  # the same as, or a near-paraphrase of (MiniLM cosine >= this value), a message seen in TRAIN.
-  # Messages with no labelled evidence (e.g. new periodic status lines) cannot raise alarms.
-  min_train_similarity: 0.9
+  # Evidence filter: an event can raise an alarm only if its message is the same as, or close to
+  # (MiniLM cosine >= tau), a message seen in TRAIN. auto = tau (or no filter) chosen by best
+  # VALIDATION F1 among report_taus; a number fixes it.
+  min_train_similarity: auto
   report_taus: [0.8, 0.9, 0.95, 1.0]   # sensitivity rows (same trained model, no extra training)
 
 novelty:
