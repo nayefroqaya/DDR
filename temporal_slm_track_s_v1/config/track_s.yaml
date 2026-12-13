@@ -15,7 +15,8 @@ columns:
   template: EventTemplate
   content: Content            # only used when message.source = content_masked
   timestamp: _ParsedTimestamp
-  label: BinaryLabel
+  label: BinaryLabel          # window label (copied to each event by the earlier preprocessing)
+  event_label: EventBinaryLabel  # per-line label for event-level training; falls back to raw 'Label', then BinaryLabel
   event_order: EventOrder     # optional; used for ordering and leakage audit
   source_row: SourceRowId     # optional; used for leakage audit
 

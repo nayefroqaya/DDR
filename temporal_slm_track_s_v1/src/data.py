@@ -136,6 +136,11 @@ def build_sequences(frames: Dict[str, pd.DataFrame], cols: dict, normal_values: 
     # one shared string table; codes are identities only (no fitted statistics leak from val/test)
     uniq = pd.Index(pd.unique(pd.concat([msgs[k] for k in SPLITS], ignore_index=True)))
     out: Dict[str, SeqSet] = {}
+    # Per-line labels: the earlier preprocessing copies the WINDOW label into BinaryLabel and keeps the
+    # original per-line label in EventBinaryLabel (node-aware) and/or the raw Drain "Label" column.
+    cands = [c for c in (cols.get("event_label"), "EventBinaryLabel", "Label") if c]
+    evc = next((c for c in cands if all(c in frames[k].columns for k in SPLITS)), None)
+    event_label_source = evc or f"{lc} (no per-line label column found)"
     for k in SPLITS:
         df = frames[k]
         work = pd.DataFrame({
@@ -143,6 +148,7 @@ def build_sequences(frames: Dict[str, pd.DataFrame], cols: dict, normal_values: 
             "code": uniq.get_indexer(msgs[k]),
             "t": pd.to_datetime(df[tc], errors="coerce").to_numpy(),
             "y": binary_labels(df[lc], normal_values),
+            "ye": binary_labels(df[evc], normal_values) if evc else binary_labels(df[lc], normal_values),
             "o": df[eo].to_numpy() if eo and eo in df.columns else np.arange(len(df)),
         })
         work = work.sort_values(["id", "o"], kind="mergesort")
@@ -160,7 +166,7 @@ def build_sequences(frames: Dict[str, pd.DataFrame], cols: dict, normal_values: 
         labels = np.maximum.reduceat(work["y"].to_numpy(np.int8), starts)
         codes = np.split(work["code"].to_numpy(np.int64), bounds)
         dts = np.split(dt_all, bounds)
-        evl = np.split(work["y"].to_numpy(np.int8), bounds)
+        evl = np.split(work["ye"].to_numpy(np.int8), bounds)
         ts_f = np.where(np.isnan(tsec), -np.inf, tsec)
         last = np.maximum.reduceat(ts_f, starts)
         last = np.where(np.isinf(last), np.nan, last)
@@ -171,7 +177,7 @@ def build_sequences(frames: Dict[str, pd.DataFrame], cols: dict, normal_values: 
     train_counts = np.bincount(np.concatenate(out["train"].codes), minlength=len(uniq))
     vocab = Vocab(uniq.tolist(), train_counts > 0, train_counts,
                   meta={"n_messages_total": len(uniq), "n_messages_train": int((train_counts > 0).sum()),
-                        "message_source": source})
+                        "message_source": source, "event_label_column": event_label_source})
     return out, vocab
 
 

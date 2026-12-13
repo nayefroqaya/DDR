@@ -227,7 +227,8 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     log(f"novelty mode={nov_mode}: share of windows with a new message {newfrac}")
     ys = {k: seqs[k].labels.astype(int) for k in D.SPLITS}
     ev_ok, ev_frac = event_supervision_available(seqs)
-    log(f"event-level supervision available={ev_ok} (anomalous TRAIN windows: {ev_frac:.4f} of events labelled 1)")
+    log(f"event-level supervision available={ev_ok} (per-line label column: {vocab.meta['event_label_column']}; "
+        f"anomalous TRAIN windows: {ev_frac:.4f} of events labelled 1)")
     wraw = {k: F.window_features(seqs[k], flags[k], ndist) for k in D.SPLITS}
     mu, sd = wraw["train"].mean(0), wraw["train"].std(0) + 1e-6          # TRAIN-only scaler
     wins = {k: (wraw[k] - mu) / sd for k in D.SPLITS}

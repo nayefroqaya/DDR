@@ -40,7 +40,8 @@ def make_split(rng, n_win, start_order, start_time, prefix, anomaly_rate, new_te
             rows.append({"Node_block_id": f"{prefix}_{w}", "EventTemplate": tp,
                          "Content": tp.replace("<*>", str(rng.integers(1, 999))),
                          "_ParsedTimestamp": pd.Timestamp(start_time) + pd.Timedelta(seconds=t),
-                         "BinaryLabel": int(anom and is_err), "EventOrder": order, "SourceRowId": order})
+                         "BinaryLabel": int(anom), "EventBinaryLabel": int(anom and is_err),
+                         "EventOrder": order, "SourceRowId": order})
             order += 1; t += float(rng.exponential(2.0))
     return pd.DataFrame(rows), order
 
@@ -96,6 +97,11 @@ def test_pipeline(proj):
     R.main(["--config", cfgp, "--dataset", "SYN", "--stage", "check"])
     assert (proj / "results_track_s" / "SYN" / "preflight_audit.json").exists()
     assert not (proj / "results_track_s" / "SYN" / "results_summary.csv").exists()
+    seqs, vocab = D.build_sequences({k: pd.read_pickle(proj.parent / "datasets" / "SYN" / f"{k}_df.pkl") for k in D.SPLITS},
+                                    yaml.safe_load(open(cfgp))["columns"], [], "template_masked")
+    assert vocab.meta["event_label_column"] == "EventBinaryLabel"
+    ev = np.concatenate([e for e, y in zip(seqs["train"].ev_labels, seqs["train"].labels) if y == 1])
+    assert 0 < ev.mean() < 0.5, ev.mean()  # per-line labels, not the copied window label
     R.main(["--config", cfgp, "--dataset", "SYN", "--stage", "run", "--device", "cpu"])
     out = proj / "results_track_s" / "SYN"
     res = pd.read_csv(out / "results_per_seed.csv")
