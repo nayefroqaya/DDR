@@ -48,6 +48,8 @@ training:
   grad_clip: 5.0
   pos_weight: sqrt            # none | sqrt | balanced   (BCE positive-class weight from TRAIN prevalence)
   early_stop_metric: auprc    # on validation
+  event_supervision: auto     # auto: use per-event labels when anomalous windows also contain normal events (BGL/TB/SP); off: window labels only
+  event_loss_weight: 1.0
 
 models:
   ours:      {d_model: 192, layers: 3, heads: 6, dropout: 0.1}
@@ -58,7 +60,7 @@ baselines:
   hgb_top_templates: 500      # dense count features for gradient boosting
   rf_trees: 300
 
-methods: [new_template, count_lr, count_rf, count_hgb, logrobust, logformer, ours, ours_nonovel]
+methods: [new_template, count_lr, count_rf, count_hgb, logrobust, logformer, ours]   # ablation: ours_nov
 seeds: [0, 1, 2, 3, 4]
 
 runtime:
@@ -72,4 +74,4 @@ novelty:
   # causal: an event is "new" if its message never appeared in any earlier-completed window
   #         (replayed train -> val -> test, no labels). Same meaning in every period.
   # train_set: old V1 definition "unseen in TRAIN" (always 0 on train -> the model cannot learn it).
-  mode: causal
+  mode: causal               # only used by the ours_nov ablation; default `ours` has no novelty channels

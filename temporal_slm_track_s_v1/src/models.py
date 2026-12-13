@@ -5,8 +5,9 @@
 - LogFormerNet : Transformer encoder over semantic event vectors (LogFormer-style encoder,
                  Guo et al. AAAI'24) trained directly on the target system (no cross-system
                  pre-training / adapters).
-- OursNet      : Transformer over compressed event runs + repeat count, time gap and
-                 semantic novelty channels, with a CLS token fused with window-level features.
+- OursNet      : Transformer over compressed event runs (MiniLM vector + repeat count + time gap),
+                 CLS token fused with window-level features, and a per-event head trained with
+                 event-level labels when the dataset has them. Window score = max event probability.
 """
 from __future__ import annotations
 
@@ -87,6 +88,9 @@ class OursNet(nn.Module):
         self.win = nn.Sequential(nn.LayerNorm(n_win), nn.Linear(n_win, d_model), nn.GELU())
         self.out = nn.Sequential(nn.Linear(3 * d_model, d_model), nn.GELU(), nn.Dropout(dropout),
                                  nn.Linear(d_model, 1))
+        # per-event head: "is THIS event anomalous", trained with event labels when they exist
+        self.ev_head = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, 1))
+        self.last_event_logits = None
 
     def forward(self, codes, num, mask, win):
         x = self.proj(self.lookup(codes)) + self.num_proj(num)
@@ -95,6 +99,7 @@ class OursNet(nn.Module):
         h = self.enc(x, m)
         mf = mask.unsqueeze(-1).float()
         mean = (h[:, 1:] * mf).sum(1) / mf.sum(1).clamp(min=1)
+        self.last_event_logits = self.ev_head(h[:, 1:]).squeeze(-1)
         return self.out(torch.cat([h[:, 0], mean, self.win(win)], 1)).squeeze(-1)
 
 
@@ -103,6 +108,6 @@ def build(name, emb, cfg, max_len, n_win):
         return LogRobustNet(emb, **cfg)
     if name == "logformer":
         return LogFormerNet(emb, max_len, **cfg)
-    if name in ("ours", "ours_nonovel"):
+    if name.startswith("ours"):
         return OursNet(emb, max_len, n_win, **cfg)
     raise ValueError(name)

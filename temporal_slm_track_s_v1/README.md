@@ -65,7 +65,10 @@ cached in `cache_embeddings/`.
 - The sequence label is the max of the event labels (same as before). Test predictions are
   written in completion order.
 - The threshold is the one with the best anomaly-class F1 on validation (`val_f1`).
-- Novelty features are time-causal (`novelty.mode: causal`): windows are replayed in completion
+- Novelty is NOT used by default. On BGL, new messages in the train period are mostly the new
+  error types of anomaly bursts, while in the test period they are mostly normal messages after
+  system changes, so "new" flips meaning over time. `ours_nov` keeps it as an ablation, with
+  time-causal novelty (`novelty.mode: causal`): windows are replayed in completion
   order (train, then val, then test). An event counts as "new" if its message never appeared in an
   earlier-completed window. Its distance is to the closest message that appeared before it. This
   needs no labels, and it means the same thing in train as in test. The old "unseen in TRAIN"
@@ -83,8 +86,9 @@ cached in `cache_embeddings/`.
 | `count_hgb` | top-500 template counts, unseen count and window features, with gradient boosting |
 | `logrobust` | LogRobust architecture (BiLSTM + attention over semantic event vectors). MiniLM vectors replace FastText+TF-IDF. |
 | `logformer` | LogFormer-style Transformer encoder over semantic event vectors, trained on the target system only (no cross-system pre-training or adapters) |
-| `ours` | Transformer over compressed event runs. Each step has its MiniLM vector plus a repeat count, time gap, unseen flag and distance to the nearest train message. A CLS token is fused with window features (length, diversity, novelty, time span). |
-| `ours_nonovel` | ablation: `ours` with the novelty channels removed |
+| `ours` | Transformer over compressed event runs (MiniLM vector + repeat count + time gap), CLS token fused with window features (length, diversity, time span), plus a per-event head. When the dataset has real per-event labels (BGL/TB/SP: auto-detected), the per-event head is trained on them and the window score is the max event probability. HDFS has block labels only, so the window head is used. |
+| `ours_winhead` | same trained model, window-head score: reported for comparison, no extra training |
+| `ours_nov` | ablation: `ours` + time-causal novelty channels ("message never seen before") |
 | `*_ens5` | the mean probability of the 5 seeds, with the threshold picked again on validation |
 
 `logrobust` and `logformer` are re-implementations on your exact PKLs, so every method sees
@@ -115,6 +119,12 @@ This prints train/val/test anomaly rates, score quantiles for normal vs anomalou
 thresholds with val and test P/R/F1/FPR, and where the false alarms fall across the test period.
 `--oracle` adds the best F1 a test-picked threshold could reach. That is an upper bound for
 analysis only, never a result.
+
+Message-level view of the false alarms (no training, about a minute):
+
+```bash
+python src/message_report.py --config config/track_s.yaml --dataset BGL --method ours --seed 0
+```
 
 ## 7. Tests
 

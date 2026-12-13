@@ -66,6 +66,7 @@ def build_fixture(tmp: Path):
     cfg["models"]["logrobust"].update(hidden=16, layers=1)
     cfg["baselines"]["rf_trees"] = 50
     cfg["seeds"] = [0, 1]
+    cfg["methods"] = cfg["methods"] + ["ours_nov"]
     cfg["runtime"]["num_threads"] = 2
     (proj / "config" / "track_s.yaml").write_text(yaml.safe_dump(cfg))
     return proj, folder
@@ -105,7 +106,7 @@ def test_pipeline(proj):
     assert "0 (normal)" in rep and "1 (anomaly)" in rep and "confusion matrix" in rep
     assert (out / "classification_reports_test.txt").exists()
     expected = {"new_template", "count_lr", "count_rf", "count_hgb", "logrobust", "logformer", "ours",
-                "logrobust_ens2", "logformer_ens2", "ours_ens2", "ours_nonovel"}
+                "logrobust_ens2", "logformer_ens2", "ours_ens2", "ours_winhead", "ours_winhead_ens2", "ours_nov"}
     assert expected <= set(res["method"]), set(res["method"])
     assert len(res[res.method == "ours"]) == 2
     pred = pd.read_csv(out / "test_predictions_ours_seed0.csv")

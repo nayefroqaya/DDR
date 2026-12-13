@@ -35,7 +35,7 @@ import features as F  # noqa: E402
 import models as M  # noqa: E402
 from metrics import best_f1_threshold, binary_metrics, report_text  # noqa: E402
 
-NEURAL = ("logrobust", "logformer", "ours", "ours_nonovel")
+NEURAL = ("logrobust", "logformer", "ours", "ours_nov")
 SEEDLESS = ("new_template", "count_lr")
 
 
@@ -62,46 +62,76 @@ def _to_device(t: dict, b: np.ndarray, win: np.ndarray, device):
     return (torch.as_tensor(t["codes"][b][:, :L], dtype=torch.long, device=device),
             torch.as_tensor(t["num"][b][:, :L], device=device),
             mask[:, :L].to(device),
-            torch.as_tensor(win[b], device=device))
+            torch.as_tensor(win[b], device=device)), \
+        torch.as_tensor(t["elab"][b][:, :L], device=device)
 
 
 @torch.no_grad()
-def predict(model, t, win, device, bs=1024) -> np.ndarray:
+def predict(model, t, win, device, bs=1024) -> dict:
+    """Returns {'window': window-head prob, 'max_event': max per-event prob (ours only)}."""
     model.eval()
-    out = []
+    w, e = [], []
     for b in _batches(len(win), bs, False, None):
-        out.append(torch.sigmoid(model(*_to_device(t, b, win, device))).float().cpu().numpy())
-    return np.concatenate(out) if out else np.zeros(0)
+        x, _ = _to_device(t, b, win, device)
+        w.append(torch.sigmoid(model(*x)).float().cpu().numpy())
+        ev = getattr(model, "last_event_logits", None)
+        if ev is not None:
+            e.append(torch.sigmoid(ev.masked_fill(~x[2], -1e4)).max(1).values.float().cpu().numpy())
+    out = {"window": np.concatenate(w) if w else np.zeros(0)}
+    if e:
+        out["max_event"] = np.concatenate(e)
+    return out
 
 
-def train_neural(name, emb, tens, wins, ys, cfg, seed, device) -> tuple[np.ndarray, np.ndarray, dict]:
+def event_supervision_available(seqs) -> tuple[bool, float]:
+    """Event labels are informative if anomalous TRAIN windows also contain normal events.
+    (BGL/TB/Spirit: per-line labels. HDFS: block label copied to every event -> not informative.)"""
+    ev = [e for e, y in zip(seqs["train"].ev_labels, seqs["train"].labels) if y == 1]
+    if not ev:
+        return False, float("nan")
+    frac = float(np.concatenate(ev).mean())
+    return frac < 0.95, frac
+
+
+def train_neural(name, emb, tens, wins, ys, cfg, seed, device, use_events=False):
     set_seed(seed)
     tr_cfg = cfg["training"]
     max_len = tens["train"]["codes"].shape[1]
-    model = M.build(name, emb, dict(cfg["models"]["ours" if name.startswith("ours") else name]), max_len, wins["train"].shape[1]).to(device)
+    model = M.build(name, emb, dict(cfg["models"]["ours" if name.startswith("ours") else name]),
+                    max_len, wins["train"].shape[1]).to(device)
     lr = tr_cfg["lr_transformer"] if name != "logrobust" else tr_cfg["lr"]
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=tr_cfg["weight_decay"])
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=tr_cfg["epochs"])
     y = ys["train"].astype(np.float32)
     pos, neg = y.sum(), len(y) - y.sum()
-    pw = {"none": 1.0, "sqrt": np.sqrt(neg / max(pos, 1)), "balanced": neg / max(pos, 1)}[tr_cfg["pos_weight"]]
+    pwf = lambda p_, n_: {"none": 1.0, "sqrt": np.sqrt(n_ / max(p_, 1)), "balanced": n_ / max(p_, 1)}[tr_cfg["pos_weight"]]  # noqa: E731
+    pw = pwf(pos, neg)
     lossf = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(float(pw), device=device))
+    if use_events:
+        el = tens["train"]["elab"][tens["train"]["mask"]]
+        epw = pwf(el.sum(), len(el) - el.sum())
+        ev_lossf = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(float(epw), device=device), reduction="none")
+    lam = float(tr_cfg.get("event_loss_weight", 1.0))
+    primary = "max_event" if use_events else "window"
     rng = np.random.default_rng(seed)
     best, best_state, wait, hist = -1.0, None, 0, []
     for ep in range(1, tr_cfg["epochs"] + 1):
         model.train(); tot = 0.0
         for b in _batches(len(y), tr_cfg["batch_size"], True, rng):
-            codes, num, mask, win = _to_device(tens["train"], b, wins["train"], device)
-            loss = lossf(model(codes, num, mask, win), torch.as_tensor(y[b], device=device))
+            x, elab = _to_device(tens["train"], b, wins["train"], device)
+            loss = lossf(model(*x), torch.as_tensor(y[b], device=device))
+            if use_events:
+                m = x[2].float()
+                loss = loss + lam * (ev_lossf(model.last_event_logits, elab) * m).sum() / m.sum().clamp(min=1)
             opt.zero_grad(set_to_none=True); loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), tr_cfg["grad_clip"]); opt.step()
             tot += loss.item() * len(b)
         sched.step()
-        pv = predict(model, tens["val"], wins["val"], device)
+        pv = predict(model, tens["val"], wins["val"], device)[primary]
         yv = ys["val"]
         score = float(average_precision_score(yv, pv)) if 0 < yv.sum() < len(yv) else -float(np.mean(pv))
         hist.append({"epoch": ep, "train_loss": tot / len(y), "val_auprc": score})
-        log(f"  {name} seed={seed} ep={ep:02d} loss={tot / len(y):.4f} val_auprc={score:.4f}")
+        log(f"  {name} seed={seed} ep={ep:02d} loss={tot / len(y):.4f} val_auprc({primary})={score:.4f}")
         if score > best + 1e-5:
             best, best_state, wait = score, copy.deepcopy(model.state_dict()), 0
         else:
@@ -109,9 +139,10 @@ def train_neural(name, emb, tens, wins, ys, cfg, seed, device) -> tuple[np.ndarr
             if wait >= tr_cfg["patience"]:
                 break
     model.load_state_dict(best_state)
-    return predict(model, tens["val"], wins["val"], device), predict(model, tens["test"], wins["test"], device), \
-        {"history": hist, "best_val_auprc": best, "pos_weight": float(pw),
-         "params": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}
+    pv, pt = predict(model, tens["val"], wins["val"], device), predict(model, tens["test"], wins["test"], device)
+    return pv, pt, {"history": hist, "best_val_auprc": best, "pos_weight": float(pw), "primary_score": primary,
+                    "event_supervision": bool(use_events),
+                    "params": int(sum(p.numel() for p in model.parameters() if p.requires_grad))}
 
 
 # ----------------------------------------------------------------------------- classic baselines
@@ -185,6 +216,8 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     newfrac = {k: float(np.mean([f.any() for f in flags[k]])) for k in D.SPLITS}
     log(f"novelty mode={nov_mode}: share of windows with a new message {newfrac}")
     ys = {k: seqs[k].labels.astype(int) for k in D.SPLITS}
+    ev_ok, ev_frac = event_supervision_available(seqs)
+    log(f"event-level supervision available={ev_ok} (anomalous TRAIN windows: {ev_frac:.3f} of events labelled 1)")
     wraw = {k: F.window_features(seqs[k], flags[k], ndist) for k in D.SPLITS}
     mu, sd = wraw["train"].mean(0), wraw["train"].std(0) + 1e-6          # TRAIN-only scaler
     wins = {k: (wraw[k] - mu) / sd for k in D.SPLITS}
@@ -249,18 +282,23 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
                 ml = cfg["sequence"]["max_len_compressed" if compressed else "max_len_raw"]
                 tens[key] = {k: F.pad_sequences(seqs[k], flags[k], ndist, ml, compressed) for k in D.SPLITS}
             t_in, w_in = tens[key], wins
-            if method == "ours_nonovel":  # ablation: same model, novelty channels removed
+            if method == "ours":  # default: novelty channels removed (new != anomalous after drift)
                 t_in = {k: {**v, "num": v["num"] * np.array([1, 1, 0, 0], np.float32)} for k, v in tens[key].items()}
                 w_in = {k: v.copy() for k, v in wins.items()}
                 for v in w_in.values():
                     v[:, F.NOVELTY_WINDOW_COLS] = 0.0
+            use_ev = method.startswith("ours") and ev_ok and cfg["training"].get("event_supervision", "auto") != "off"
             for s in run_seeds:
-                pv, pt, info = train_neural(method, emb, t_in, w_in, ys, cfg, s, device)
+                pv, pt, info = train_neural(method, emb, t_in, w_in, ys, cfg, s, device, use_ev)
                 D.save_json(out / f"training_{method}_seed{s}.json", info)
-                record(method, s, pv, pt, {"params": info["params"]})
-            if len(run_seeds) > 1:  # seed ensemble: mean probability, threshold again on VALIDATION
-                pv = np.mean([a for a, _ in store[method]], 0); pt = np.mean([b for _, b in store[method]], 0)
-                record(f"{method}_ens{len(run_seeds)}", -1, pv, pt)
+                prim = info["primary_score"]
+                record(method, s, pv[prim], pt[prim], {"params": info["params"], "score": prim})
+                if prim != "window":  # same trained model, window-head score, for comparison only
+                    record(f"{method}_winhead", s, pv["window"], pt["window"], {"score": "window"})
+            for m_ in [method, f"{method}_winhead"]:
+                if len(run_seeds) > 1 and m_ in store:  # seed ensemble, threshold again on VALIDATION
+                    pv = np.mean([a_ for a_, _ in store[m_]], 0); pt = np.mean([b_ for _, b_ in store[m_]], 0)
+                    record(f"{m_}_ens{len(run_seeds)}", -1, pv, pt)
             continue
         raise ValueError(f"Unknown method {method}")
 
@@ -275,7 +313,8 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     D.save_json(out / "run_info.json", {"config": cfg, "args": vars(args), "device": device,
                                         "torch": torch.__version__, "python": platform.python_version(),
                                         "protocol": "train=fit, val=early stop + threshold, test=scored once",
-                                        "main_threshold_rule": main_rule, "train_prevalence": prior})
+                                        "main_threshold_rule": main_rule, "train_prevalence": prior,
+                                        "event_supervision_available": ev_ok, "anomalous_window_event_rate": ev_frac})
     (out / "classification_reports_test.txt").write_text("\n\n".join(reports))
     log("\n\n" + "\n\n".join(reports))
     log(f"train prevalence={prior:.4f} val={ys['val'].mean():.4f} test={ys['test'].mean():.4f}")

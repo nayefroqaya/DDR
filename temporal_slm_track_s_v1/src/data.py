@@ -94,12 +94,13 @@ def leakage_audit(frames: Dict[str, pd.DataFrame], cols: dict, strict_order: boo
 
 # ----------------------------------------------------------------------------- sequences
 @dataclass
-class SeqSet:
+class SeqSet:  # noqa: D101
     ids: List[str]
     labels: np.ndarray                 # (n,) int8
     codes: List[np.ndarray]            # message code per event (index into Vocab.messages)
     dts: List[np.ndarray]              # seconds since previous event in the sequence (float32)
     last_time: np.ndarray              # completion time (for ordering outputs)
+    ev_labels: List[np.ndarray] = field(default_factory=list)  # per-event 0/1 (TRAIN supervision only)
 
 
 @dataclass
@@ -154,13 +155,14 @@ def build_sequences(frames: Dict[str, pd.DataFrame], cols: dict, normal_values: 
         labels = np.maximum.reduceat(work["y"].to_numpy(np.int8), starts)
         codes = np.split(work["code"].to_numpy(np.int64), bounds)
         dts = np.split(dt_all, bounds)
+        evl = np.split(work["y"].to_numpy(np.int8), bounds)
         ts_f = np.where(np.isnan(tsec), -np.inf, tsec)
         last = np.maximum.reduceat(ts_f, starts)
         last = np.where(np.isinf(last), np.nan, last)
         order = np.argsort(np.asarray(last, dtype=float), kind="mergesort")  # completion order
         out[k] = SeqSet([ids[i] for i in order], np.asarray(labels, np.int8)[order],
                         [codes[i] for i in order], [dts[i] for i in order],
-                        np.asarray(last, dtype=float)[order])
+                        np.asarray(last, dtype=float)[order], [evl[i] for i in order])
     train_counts = np.bincount(np.concatenate(out["train"].codes), minlength=len(uniq))
     vocab = Vocab(uniq.tolist(), train_counts > 0, train_counts,
                   meta={"n_messages_total": len(uniq), "n_messages_train": int((train_counts > 0).sum()),

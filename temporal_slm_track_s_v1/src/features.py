@@ -134,22 +134,27 @@ def pad_sequences(s: SeqSet, flags: List[np.ndarray], ndist: np.ndarray, max_len
     codes = np.zeros((n, max_len), np.int64)          # 0 = padding; message i -> i + 1
     num = np.zeros((n, max_len, 4), np.float32)       # log count, log gap, new flag, novelty distance
     mask = np.zeros((n, max_len), bool)
-    for i, (c, d, f) in enumerate(zip(s.codes, s.dts, flags)):
+    elab = np.zeros((n, max_len), np.float32)        # event (run) labels, used only as TRAIN targets
+    evs = s.ev_labels if s.ev_labels else [np.zeros(len(c), np.int8) for c in s.codes]
+    for i, (c, d, f, e) in enumerate(zip(s.codes, s.dts, flags, evs)):
         if compressed:
             starts = np.flatnonzero(np.r_[True, c[1:] != c[:-1]]) if len(c) else np.zeros(0, int)
             c, cnt, gap = compress(c, d)
-            f = np.maximum.reduceat(f.astype(np.int8), starts).astype(bool) if len(starts) else f
+            if len(starts):
+                f = np.maximum.reduceat(f.astype(np.int8), starts).astype(bool)
+                e = np.maximum.reduceat(e.astype(np.int8), starts)
         else:
             cnt, gap = np.ones(len(c), np.float32), d
-        c, cnt, gap, f = (_fit_len(a, max_len) for a in (c, cnt, gap, f))
+        c, cnt, gap, f, e = (_fit_len(a, max_len) for a in (c, cnt, gap, f, e))
         L = len(c)
         codes[i, :L] = c + 1
         num[i, :L, 0] = np.log1p(cnt)
         num[i, :L, 1] = np.log1p(gap)
         num[i, :L, 2] = f
         num[i, :L, 3] = f * ndist[c]
+        elab[i, :L] = e
         mask[i, :L] = True
-    return {"codes": codes, "num": num, "mask": mask}
+    return {"codes": codes, "num": num, "mask": mask, "elab": elab}
 
 
 def window_features(s: SeqSet, flags: List[np.ndarray], ndist: np.ndarray) -> np.ndarray:
