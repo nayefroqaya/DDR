@@ -76,8 +76,8 @@ def predict(model, t, win, device, taus=(), bs=1024) -> dict:
         x, _ = _to_device(t, b, win, device)
         out["window"].append(torch.sigmoid(model(*x)).float().cpu().numpy())
         ev = getattr(model, "last_event_logits", None)
-        if ev is None:
-            continue
+        if ev is None or not getattr(model, "event_trained", False):
+            continue  # never report scores of an event head that was not trained
         p = torch.sigmoid(ev.float()).masked_fill(~x[2], 0.0)
         out.setdefault("max_event", []).append(p.max(1).values.cpu().numpy())
         if "nsim" in t:
@@ -95,7 +95,9 @@ def event_supervision_available(seqs) -> tuple[bool, float]:
     if not ev:
         return False, float("nan")
     frac = float(np.concatenate(ev).mean())
-    return frac < 0.95, frac
+    # HDFS-style labels are exactly 1.0 (block label copied to every event). Any real per-line
+    # labelling (even 97% anomalous events inside bursts) is informative.
+    return frac < 0.999, frac
 
 
 def train_neural(name, emb, tens, wins, ys, cfg, seed, device, use_events=False):
@@ -118,6 +120,7 @@ def train_neural(name, emb, tens, wins, ys, cfg, seed, device, use_events=False)
         ev_lossf = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(float(epw), device=device), reduction="none")
     lam = float(tr_cfg.get("event_loss_weight", 1.0))
     primary = "max_event" if use_events else "window"
+    model.event_trained = bool(use_events)
     rng = np.random.default_rng(seed)
     best, best_state, wait, hist = -1.0, None, 0, []
     for ep in range(1, tr_cfg["epochs"] + 1):
@@ -224,7 +227,7 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     log(f"novelty mode={nov_mode}: share of windows with a new message {newfrac}")
     ys = {k: seqs[k].labels.astype(int) for k in D.SPLITS}
     ev_ok, ev_frac = event_supervision_available(seqs)
-    log(f"event-level supervision available={ev_ok} (anomalous TRAIN windows: {ev_frac:.3f} of events labelled 1)")
+    log(f"event-level supervision available={ev_ok} (anomalous TRAIN windows: {ev_frac:.4f} of events labelled 1)")
     wraw = {k: F.window_features(seqs[k], flags[k], ndist) for k in D.SPLITS}
     mu, sd = wraw["train"].mean(0), wraw["train"].std(0) + 1e-6          # TRAIN-only scaler
     wins = {k: (wraw[k] - mu) / sd for k in D.SPLITS}
