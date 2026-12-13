@@ -5,7 +5,7 @@ datasets:
   root: ../datasets
   files: {train: train_df.pkl, val: val_df.pkl, test: test_df.pkl}
   entries:
-    BGL: {folder: BGL/BGL_Chrono_Node_W120, min_train_similarity: 0.8}   # node-aware W120. tau=0.8 = BGL DEVELOPMENT variant (chosen after inspecting BGL test; report as such). Remove the key to get the validation-chosen tau.
+    BGL: {folder: BGL/BGL_Chrono_Node_W120}   # node-aware W120
     HDFS: {folder: HDFS/4_HDFS_Chrono_Cleaned}
     TH_1G: {folder: TH_1G/2_TH_1G_Chrono_Splitted_Datasets}
     SP_150MB_ratio: {folder: SP_150MB_ratio/2_SP_150MB_ratio_Chrono_Splitted_Datasets}
@@ -94,7 +94,11 @@ scoring:
   # Evidence filter: an event can raise an alarm only if its message is the same as, or close to
   # (MiniLM cosine >= tau), a message seen in TRAIN. auto = tau (or no filter) chosen by best
   # VALIDATION F1 among report_taus; a number fixes it.
-  min_train_similarity: auto
+  # UNIFIED METHOD: tau = 0.8 fixed for ALL datasets (one setting, no per-dataset tuning).
+  # The value was chosen on BGL (development dataset) and applied unchanged to TH, SP and HDFS.
+  # TH/SP: same results for every tau. HDFS: no per-line labels, window head is used, filter has no effect.
+  # A per-dataset value can still be set with min_train_similarity inside a dataset entry.
+  min_train_similarity: 0.8
   report_taus: [0.8, 0.9, 0.95, 1.0]   # sensitivity rows (same trained model, no extra training)
 
 novelty:

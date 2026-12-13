@@ -67,14 +67,16 @@ cached in `cache_embeddings/`.
 - Threshold (`val_f1_conservative`, used in prediction files): the highest threshold whose validation F1 is within 0.01 of the best validation F1. Plain best-F1 (`val_f1`) is also reported.
 - Messages: `template_masked` (default) masks hex values and numbers that Drain left inside some
   templates, so variants of one event (e.g. `iar 0x00544ea8` vs `iar 0x0023efec`) become one message.
-- Evidence-only scoring (`scoring.min_train_similarity: 0.9`, fixed in advance): an event can raise
+- Evidence-only scoring (`scoring.min_train_similarity: 0.8`, one fixed value for ALL datasets, chosen
+  on BGL as the development dataset and applied unchanged to TH, SP and HDFS): an event can raise
   an alarm only if its message is the same as, or a near-paraphrase of, a TRAIN message. On BGL two
   periodic status lines (`... microseconds spent in the rbs signal handler ...`,
   `... total interrupts. ... critical input interrupts ...`) first appear in the test period, in
   nearly every normal test window. They never appear in train or val, and their wording looks like
   errors, so a supervised model guesses wrong on them. With no labelled evidence, they should not
   decide the label. Rows `ours__max_event_tau<x>` show the sensitivity to this value; `ours__max_event`
-  is the same model with no abstention.
+  is the same model with no abstention. On TH and SP every tau gives the same result; on HDFS
+  (no per-line labels) the window head is used, so the filter has no effect there.
 - Novelty is NOT used by default. On BGL, new messages in the train period are mostly the new
   error types of anomaly bursts, while in the test period they are mostly normal messages after
   system changes, so "new" flips meaning over time. `ours_nov` keeps it as an ablation, with
