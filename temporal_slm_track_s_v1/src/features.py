@@ -60,6 +60,25 @@ def nearest_train_similarity(emb: np.ndarray, seen: np.ndarray, chunk: int = 409
     return sim
 
 
+def nearest_train_index(emb: np.ndarray, seen: np.ndarray, chunk: int = 4096) -> Tuple[np.ndarray, np.ndarray]:
+    """Index and cosine similarity of each message's closest TRAIN message (itself if in TRAIN)."""
+    idx = np.arange(len(emb))
+    sim = np.ones(len(emb), np.float32)
+    ref_ids = np.flatnonzero(seen)
+    todo = np.flatnonzero(~seen)
+    if len(ref_ids) == 0:
+        sim[todo] = 0.0
+        return idx, sim
+    ref = emb[ref_ids]
+    for s in range(0, len(todo), chunk):
+        part = todo[s:s + chunk]
+        m = emb[part] @ ref.T
+        j = m.argmax(1)
+        idx[part] = ref_ids[j]
+        sim[part] = m[np.arange(len(part)), j]
+    return idx, sim
+
+
 # ----------------------------------------------------------------------------- novelty
 def causal_novelty(seqs: Dict[str, SeqSet], emb: np.ndarray, device: str = "cpu", chunk: int = 2048):
     """Time-causal, label-free novelty, defined the same way in TRAIN, VAL and TEST.

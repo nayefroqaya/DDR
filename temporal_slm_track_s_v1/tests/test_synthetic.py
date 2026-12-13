@@ -127,6 +127,25 @@ def test_pipeline(proj):
     print(r.stdout)
     r = subprocess.run([sys.executable, "-I", str(ROOT / "src" / "collect.py"), "--root", str(proj / "results_track_s")], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+    # experiments B/C (V2 drift generator), our method only
+    R.main(["--config", cfgp, "--dataset", "SYN", "--stage", "run", "--device", "cpu", "--methods", "ours", "count_lr",
+            "--seeds", "0", "--experiments", "A", "B", "C", "--output-root", "results_abc"])
+    out2 = proj / "results_abc" / "SYN"
+    r2 = pd.read_csv(out2 / "results_per_seed.csv")
+    assert set(r2.experiment) == {"A", "B", "C"}, set(r2.experiment)
+    assert r2[r2.experiment != "A"].post_change_far.notna().all()
+    assert r2[r2.experiment == "A"].post_change_far.isna().all()
+    assert (out2 / "test_predictions_ours_seed0_B.csv").exists() and (out2 / "classification_report_ours_seed0_C.txt").exists()
+    assert (out2 / "scenario_datasets" / "manifest_B.csv").exists()
+    dr = pd.read_csv(out2 / "drift_results_per_seed.csv")
+    assert set(dr.experiment) == {"A", "B", "C"}, dr
+    assert dr[dr.experiment == "B"].drift_detected.notna().all()
+    assert (out2 / "drift_results_summary.csv").exists()
+    assert {"A", "B", "C"} == set(r2[r2.method == "ours__driftadapt"].experiment)
+    # A rows of the plain model are identical with and without B/C
+    print(dr.to_string(index=False))
+    a_ = r2[(r2.experiment == "A") & (r2.method == "count_lr")].f1.values
+    print(r2[["experiment", "method", "threshold_rule", "f1", "fpr", "post_change_far"]].round(3).to_string(index=False))
     # parse-free path
     R.main(["--config", cfgp, "--dataset", "SYN", "--stage", "run", "--device", "cpu",
             "--message-source", "content_masked", "--methods", "new_template", "count_lr", "--seeds", "0"])

@@ -61,6 +61,24 @@ baselines:
   hgb_top_templates: 500      # dense count features for gradient boosting
   rf_trees: 300
 
+experiments: [A]           # add B and C for the controlled log-format drift scenarios (V2 generator)
+controlled_drift:
+  template_prefix: 'Service activity: '
+  seed: 42
+  sudden_drift_label_window: 20
+  gradual_low: 0.3
+  gradual_high: 0.8
+  min_normal_sequences: 20
+  export_pkls: false        # true: also save frozen A/B/C PKLs (+checksums) for baselines (large files)
+
+drift_detection:            # experiments B/C only (label-free detector + adaptation, see src/drift.py)
+  recent: 5                 # windows in the recent block
+  reference: 50             # windows in the reference block before it
+  persistence: 2            # consecutive exceedances before a DRIFT alarm
+  quantile: 1.0             # theta = this quantile of the clean-validation statistic + margin
+  margin: 0.02
+  map_taus: [0.7, 0.8, 0.9] # candidate mappings; chosen (or none) on VALIDATION B/C scenarios
+
 methods: [new_template, count_lr, count_rf, count_hgb, logrobust, logformer, ours]   # ablation: ours_nov
 seeds: [0, 1, 2, 3, 4]
 

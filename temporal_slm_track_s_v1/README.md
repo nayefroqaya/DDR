@@ -119,6 +119,30 @@ re-implementations, and cite the published numbers separately as context.
 - `training_<method>_seed<k>.json`: per-epoch loss and validation AUPRC.
 - `ALL_RESULTS.csv` (from `src/collect.py`): one table for every dataset.
 
+## 5b. Experiments B and C (controlled log-format drift)
+
+`--experiments A B C` (or `bash run_ours_abc.sh`) builds B and C from the TEST stream with the
+unchanged V2 generator (`src/controlled_scenarios.py`): the prefix `Service activity: ` is added to
+normal templates from 30% of completed test windows (B, sudden) or with probability rising from
+30% to 80% (C, gradual). Anomalous windows, order, timestamps and labels are unchanged. The same
+frozen model and validation threshold score A, B and C. Extra outputs: column `experiment`,
+`post_change_far` (false-anomaly rate on normal windows after the transition, as in V2),
+`test_predictions_<method>_seed<k>_B.csv`, `classification_report_<method>_seed<k>_C.txt`, and
+`scenario_datasets/manifest_{A,B,C}.csv` + generation metadata.
+
+Drift detection and adaptation (`src/drift.py`, B/C runs only; the A code path is unchanged):
+- Detector, label-free and causal: per window, the share of events whose message was never seen
+  before (train, then validation, then earlier test windows). Alarm when the mean of the last 5
+  windows exceeds the mean of the 50 before by more than theta, for 2 windows in a row. theta =
+  the highest value of that statistic on the clean validation stream + 0.02.
+- Adaptation, after the first alarm only: a message not seen in train is read as its closest train
+  message (MiniLM cosine >= map_tau). map_tau (0.7 / 0.8 / 0.9) or "no adaptation" is chosen on
+  validation B/C scenarios made with the same V2 generator from the validation stream.
+- Outputs: method `ours__driftadapt` (A/B/C rows, same validation threshold as `ours`),
+  `drift_results_per_seed.csv` and `drift_results_summary.csv` with drift detected, detection delay
+  (windows) and false drift alarms per 1,000 pre-change windows (V2 definitions).
+- The B/C generator is V2's, unchanged: the benchmark itself is not tuned.
+
 ## 6. Diagnosing a run
 
 ```bash

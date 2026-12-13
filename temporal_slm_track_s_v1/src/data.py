@@ -132,16 +132,17 @@ def build_sequences(frames: Dict[str, pd.DataFrame], cols: dict, normal_values: 
                     source: str) -> tuple[Dict[str, SeqSet], Vocab]:
     idc, tc, lc = cols["id"], cols["timestamp"], cols["label"]
     eo = cols.get("event_order")
-    msgs = {k: _message_series(frames[k], cols, source) for k in SPLITS}
+    keys = list(frames)  # train/val/test (+ optional test scenarios such as test_B, test_C)
+    msgs = {k: _message_series(frames[k], cols, source) for k in keys}
     # one shared string table; codes are identities only (no fitted statistics leak from val/test)
-    uniq = pd.Index(pd.unique(pd.concat([msgs[k] for k in SPLITS], ignore_index=True)))
+    uniq = pd.Index(pd.unique(pd.concat([msgs[k] for k in keys], ignore_index=True)))
     out: Dict[str, SeqSet] = {}
     # Per-line labels: the earlier preprocessing copies the WINDOW label into BinaryLabel and keeps the
     # original per-line label in EventBinaryLabel (node-aware) and/or the raw Drain "Label" column.
     cands = [c for c in (cols.get("event_label"), "EventBinaryLabel", "Label") if c]
-    evc = next((c for c in cands if all(c in frames[k].columns for k in SPLITS)), None)
+    evc = next((c for c in cands if all(c in frames[k].columns for k in keys)), None)
     event_label_source = evc or f"{lc} (no per-line label column found)"
-    for k in SPLITS:
+    for k in keys:
         df = frames[k]
         work = pd.DataFrame({
             "id": df[idc].astype(str).to_numpy(),
