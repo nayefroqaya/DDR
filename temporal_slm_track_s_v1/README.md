@@ -1,0 +1,113 @@
+# Track S v1: supervised log anomaly detection on strict chronological splits
+
+This is a new, clean project. It is not a copy of V5. It reuses your existing chronological
+60/10/30 PKLs (read-only) and keeps the same leakage guarantees. The headline setting is
+supervised, the same family as LogRobust and LogFormer.
+
+## 1. Where to put it
+
+Put this folder next to `datasets/`, as you did with the older projects:
+
+```text
+/storage/home/roqaya/DDR/
+  datasets/BGL/BGL_Chrono_Node_W120/{train_df,val_df,test_df}.pkl
+  datasets/HDFS/4_HDFS_Chrono_Cleaned/...
+  datasets/TH_1G/2_TH_1G_Chrono_Splitted_Datasets/...
+  datasets/SP_150MB_ratio/2_SP_150MB_ratio_Chrono_Splitted_Datasets/...
+  temporal_slm_track_s_v1/      <- this project
+```
+
+These are the same folders as in your V5 configs. To use global W120 for BGL instead of
+node-aware, change `datasets.entries.BGL.folder` to `BGL/2_BGL_Chrono_Splitted_Datasets` in
+`config/track_s.yaml`. Use one choice for every method.
+
+## 2. Run
+
+```bash
+cd /storage/home/roqaya/DDR/temporal_slm_track_s_v1
+PY=/storage/home/roqaya/conda_envs/AD/bin/python
+$PY -m pip install -r requirements.txt          # same packages as V5
+
+# 1) preflight only: leakage audit + counts, no training (fast, do this first)
+$PY src/run.py --config config/track_s.yaml --dataset all --stage check
+
+# 2) one dataset, all methods, 5 seeds
+$PY src/run.py --config config/track_s.yaml --dataset BGL --stage run
+
+# or everything, then one combined table
+bash run_all.sh
+```
+
+Useful options:
+- `--methods ours count_hgb` runs only some methods.
+- `--seeds 0` gives a quick single-seed run.
+- `--message-source content_masked` is the parse-free ablation. It uses the raw `Content` with
+  numbers, IPs, hex, paths and block ids masked, and no Drain at all. This answers the
+  "Drain was fitted on the full corpus" concern. Results go to `results_track_s/<DS>__content_masked/`.
+- `--dataset-root /abs/path/datasets` handles a different data location.
+
+MiniLM (`sentence-transformers/all-MiniLM-L6-v2`) is the same encoder V5 used. If compute nodes
+have no internet, set `encoder.name` in the YAML to your local model folder. Embeddings are
+cached in `cache_embeddings/`.
+
+## 3. Protocol (fixed before test)
+
+| Data | Used for |
+|---|---|
+| TRAIN (first 60% in time) | fitting every model, the seen-message set, count vocabulary and feature scaler |
+| VAL (next 10%) | early stopping (validation AUPRC) and the decision threshold (max anomaly-class F1) |
+| TEST (last 30%) | scored once per method and seed with the frozen model and threshold |
+
+- The audit fails the run if any `Node_block_id` or `SourceRowId` is shared, or if
+  `max(EventOrder)` of an earlier split is not below `min(EventOrder)` of the next split.
+- The sentence encoder is frozen and pretrained, so embedding a val/test message fits nothing.
+  "Unseen message" and "nearest train message" features compare only with TRAIN.
+- The sequence label is the max of the event labels (same as before). Test predictions are
+  written in completion order.
+- Thresholds are never picked on test. `new_template` uses its fixed classic rule (any message
+  not seen in train means anomaly).
+
+## 4. Methods
+
+| Name | What it is |
+|---|---|
+| `new_template` | classic rule: any message unseen in TRAIN means anomaly (the trivial detector from the FSE'24 critical review) |
+| `count_lr` | event-count vector with logistic regression (balanced) |
+| `count_rf` | event-count vector with random forest |
+| `count_hgb` | top-500 template counts, unseen count and window features, with gradient boosting |
+| `logrobust` | LogRobust architecture (BiLSTM + attention over semantic event vectors). MiniLM vectors replace FastText+TF-IDF. |
+| `logformer` | LogFormer-style Transformer encoder over semantic event vectors, trained on the target system only (no cross-system pre-training or adapters) |
+| `ours` | Transformer over compressed event runs. Each step has its MiniLM vector plus a repeat count, time gap, unseen flag and distance to the nearest train message. A CLS token is fused with window features (length, diversity, novelty, time span). |
+| `*_ens5` | the mean probability of the 5 seeds, with the threshold picked again on validation |
+
+`logrobust` and `logformer` are re-implementations on your exact PKLs, so every method sees
+the same windows and labels. In the paper, call them "LogRobust-style" and "LogFormer-style"
+re-implementations, and cite the published numbers separately as context.
+
+## 5. Outputs (`results_track_s/<dataset>/`)
+
+- `preflight_audit.json`: leakage checks, time ranges, sequences, anomalies and prevalence per
+  split, and how many test windows contain unseen messages.
+- `results_per_seed.csv`: one row per method and seed with P, R, F1, macro-F1, FPR, AUROC,
+  AUPRC, TP/FP/FN/TN, validation F1 and the threshold.
+- `results_summary.csv`: mean ± std over seeds.
+- `test_predictions_<method>_seed<k>.csv`: id, label, score, prediction and completion time.
+- `training_<method>_seed<k>.json`: per-epoch loss and validation AUPRC.
+- `ALL_RESULTS.csv` (from `src/collect.py`): one table for every dataset.
+
+## 6. Tests
+
+```bash
+python tests/test_synthetic.py
+```
+
+These run on CPU with synthetic chronological data and a mock encoder. They check the leakage
+audit (it must reject shared IDs and broken event order), check-only mode, every method end to
+end, seed ensembles, prediction files and the parse-free path. They do not test real MiniLM,
+GPU or your datasets.
+
+## 7. What to send back after the first run
+
+Send `ALL_RESULTS.csv` and the four `preflight_audit.json` files. If a dataset has very few
+validation anomalies (Thunderbird often does), the preflight warns you. That is the first thing
+to look at if its F1 is unstable.
