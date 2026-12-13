@@ -1,0 +1,85 @@
+# Track S: supervised, strict chronological 60/10/30, leakage-audited.
+# Paths are relative to this project folder; put the project inside /storage/home/roqaya/DDR
+# next to datasets/ (same layout as the earlier temporal_slm_chronological_* projects).
+datasets:
+  root: ../datasets
+  files: {train: train_df.pkl, val: val_df.pkl, test: test_df.pkl}
+  entries:
+    BGL: {folder: BGL/BGL_Chrono_Node_W120}            # node-aware W120 (V4/V5). Global W120 alternative: BGL/2_BGL_Chrono_Splitted_Datasets
+    HDFS: {folder: HDFS/4_HDFS_Chrono_Cleaned}
+    TH_1G: {folder: TH_1G/2_TH_1G_Chrono_Splitted_Datasets}
+    SP_150MB_ratio: {folder: SP_150MB_ratio/2_SP_150MB_ratio_Chrono_Splitted_Datasets}
+
+columns:
+  id: Node_block_id
+  template: EventTemplate
+  content: Content            # only used when message.source = content_masked
+  timestamp: _ParsedTimestamp
+  label: BinaryLabel          # window label (copied to each event by the earlier preprocessing)
+  event_label: EventBinaryLabel  # per-line label for event-level training; falls back to raw 'Label', then BinaryLabel
+  event_order: EventOrder     # optional; used for ordering and leakage audit
+  source_row: SourceRowId     # optional; used for leakage audit
+
+labels:
+  normal_values: ['-', normal, '0', '0.0', 'false', benign, non-anomaly, non_anomaly, nonanomaly]
+
+audit:
+  strict_event_order: true    # fail if max(train) >= min(val) or max(val) >= min(test) on EventOrder
+  min_val_anomalies: 5        # below this, warn: threshold falls back to 0.5
+
+message:
+  source: template_masked     # template_masked: Drain template with leftover hex/numbers masked | template | content_masked (parse-free)
+
+encoder:
+  name: sentence-transformers/all-MiniLM-L6-v2   # frozen; 'mock' for CPU tests
+  batch_size: 512
+  cache_dir: cache_embeddings
+
+sequence:
+  max_len_raw: 128            # LogRobust/LogFormer-style input (raw event order)
+  max_len_compressed: 128     # ours: consecutive duplicates merged, with repeat counts
+
+training:
+  batch_size: 256
+  epochs: 30
+  patience: 5
+  lr: 0.001
+  lr_transformer: 0.0005
+  weight_decay: 0.0001
+  grad_clip: 5.0
+  pos_weight: sqrt            # none | sqrt | balanced   (BCE positive-class weight from TRAIN prevalence)
+  early_stop_metric: auprc    # on validation
+  event_supervision: auto     # auto: use per-event labels when anomalous windows also contain normal events (BGL/TB/SP); off: window labels only
+  event_loss_weight: 1.0
+
+models:
+  ours:      {d_model: 192, layers: 3, heads: 6, dropout: 0.1}
+  logformer: {d_model: 128, layers: 2, heads: 4, dropout: 0.1}
+  logrobust: {hidden: 128, layers: 2, dropout: 0.1}
+
+baselines:
+  hgb_top_templates: 500      # dense count features for gradient boosting
+  rf_trees: 300
+
+methods: [new_template, count_lr, count_rf, count_hgb, logrobust, logformer, ours]   # ablation: ours_nov
+seeds: [0, 1, 2, 3, 4]
+
+runtime:
+  device: auto                # auto | cpu | cuda
+  num_threads: 8
+
+output:
+  root: results_track_s
+
+scoring:
+  # Evidence filter: an event can raise an alarm only if its message is the same as, or close to
+  # (MiniLM cosine >= tau), a message seen in TRAIN. auto = tau (or no filter) chosen by best
+  # VALIDATION F1 among report_taus; a number fixes it.
+  min_train_similarity: auto
+  report_taus: [0.8, 0.9, 0.95, 1.0]   # sensitivity rows (same trained model, no extra training)
+
+novelty:
+  # causal: an event is "new" if its message never appeared in any earlier-completed window
+  #         (replayed train -> val -> test, no labels). Same meaning in every period.
+  # train_set: old V1 definition "unseen in TRAIN" (always 0 on train -> the model cannot learn it).
+  mode: causal               # only used by the ours_nov ablation; default `ours` has no novelty channels
