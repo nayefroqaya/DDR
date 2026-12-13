@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from metrics import best_f1_threshold, binary_metrics  # noqa: E402
+from metrics import best_f1_threshold, binary_metrics, conservative_threshold  # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--dir", required=True)
@@ -41,17 +41,17 @@ print("score quantiles of NORMAL windows   val:", np.round(np.quantile(sv[yv == 
       " test:", np.round(np.quantile(st[yt == 0], q), 4))
 print("score quantiles of ANOMALY windows  val:", np.round(np.quantile(sv[yv == 1], q), 4) if yv.sum() else "-",
       " test:", np.round(np.quantile(st[yt == 1], q), 4) if yt.sum() else "-")
-rules = {"val_f1": best_f1_threshold(yv, sv, 0.5)[0]}
+rules = {"val_f1": best_f1_threshold(yv, sv, 0.5)[0], "val_f1_conservative": conservative_threshold(yv, sv, 0.5)[0]}
 for r, t in rules.items():
     mv, mt = binary_metrics(yv, sv, t), binary_metrics(yt, st, t)
     print(f"[{r:12s}] thr={t:.4g} | VAL P={mv['precision']:.3f} R={mv['recall']:.3f} F1={mv['f1']:.3f} "
           f"FPR={mv['fpr']:.4f} | TEST P={mt['precision']:.3f} R={mt['recall']:.3f} F1={mt['f1']:.3f} "
           f"FPR={mt['fpr']:.4f} FP={mt['fp']}")
-t = rules["val_f1"]
+t = rules["val_f1_conservative"]
 test["fp"] = (st >= t) & (yt == 0)
 test["decile"] = pd.qcut(test.reset_index().index, 10, labels=False)
 by = test.groupby("decile").agg(windows=("label", "size"), anomalies=("label", "sum"), false_alarms=("fp", "sum"))
-print("\nfalse alarms across the TEST period (deciles in completion order, val_f1 threshold):")
+print("\nfalse alarms across the TEST period (deciles in completion order, val_f1_conservative threshold):")
 print(by.to_string())
 if a.oracle:
     ot, of1 = best_f1_threshold(yt, st, 0.5)

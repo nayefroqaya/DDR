@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data as D  # noqa: E402
 import features as F  # noqa: E402
 import models as M  # noqa: E402
-from metrics import best_f1_threshold, binary_metrics, report_text  # noqa: E402
+from metrics import best_f1_threshold, binary_metrics, conservative_threshold, report_text  # noqa: E402
 
 NEURAL = ("logrobust", "logformer", "ours", "ours_nov")
 SEEDLESS = ("new_template", "count_lr")
@@ -240,13 +240,14 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     rows, store, reports = [], {}, []
 
     prior = float(ys["train"].mean())          # TRAIN anomaly rate: known before validation/test
-    main_rule = "val_f1"
+    main_rule = "val_f1_conservative"
 
     def record(method, seed, pv, pt, extra=None, fixed_thr=None):
         if fixed_thr is not None:
             rules = {"fixed": fixed_thr}
         else:
-            rules = {"val_f1": best_f1_threshold(ys["val"], pv, 0.5)[0]}
+            rules = {"val_f1_conservative": conservative_threshold(ys["val"], pv, 0.5)[0],
+                     "val_f1": best_f1_threshold(ys["val"], pv, 0.5)[0]}
         tag = f"{method}_seed{seed}"
         for rule, thr in rules.items():
             m = binary_metrics(ys["test"], pt, thr)

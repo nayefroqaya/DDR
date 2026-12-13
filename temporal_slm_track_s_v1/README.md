@@ -64,7 +64,7 @@ cached in `cache_embeddings/`.
   "Unseen message" and "nearest train message" features compare only with TRAIN.
 - The sequence label is the max of the event labels (same as before). Test predictions are
   written in completion order.
-- The threshold is the one with the best anomaly-class F1 on validation (`val_f1`).
+- Threshold (`val_f1_conservative`, used in prediction files): the highest threshold whose validation F1 is within 0.01 of the best validation F1. Plain best-F1 (`val_f1`) is also reported.
 - Messages: `template_masked` (default) masks hex values and numbers that Drain left inside some
   templates, so variants of one event (e.g. `iar 0x00544ea8` vs `iar 0x0023efec`) become one message.
 - Evidence-only scoring (`scoring.min_train_similarity: 0.9`, fixed in advance): an event can raise

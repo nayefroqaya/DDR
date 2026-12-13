@@ -33,6 +33,22 @@ def prior_f1_threshold(y: np.ndarray, score: np.ndarray, prior: float, fallback:
     return float(thr[i]), float(f[i])
 
 
+def conservative_threshold(y: np.ndarray, score: np.ndarray, fallback: float, tol: float = 0.01) -> tuple[float, float]:
+    """Best-F1 on VALIDATION with ties broken towards fewer alarms.
+
+    Takes the HIGHEST threshold whose validation F1 is within `tol` of the best validation F1.
+    Rationale (fixed before use on unseen datasets): in chronological splits the scores of normal
+    windows drift upwards over time, so among thresholds that validation cannot tell apart,
+    the one with the most margin above the normal scores is the safest.
+    """
+    if y.sum() == 0 or y.sum() == len(y):
+        return fallback, float("nan")
+    p, r, t = precision_recall_curve(y, score)
+    f = 2 * p[:-1] * r[:-1] / np.clip(p[:-1] + r[:-1], 1e-12, None)
+    best = float(np.nanmax(f))
+    return float(t[f >= best - tol].max()), best
+
+
 def binary_metrics(y: np.ndarray, score: np.ndarray, thr: float) -> dict:
     pred = (score >= thr).astype(int)
     tp = int(((pred == 1) & (y == 1)).sum()); fp = int(((pred == 1) & (y == 0)).sum())
