@@ -58,7 +58,7 @@ baselines:
   hgb_top_templates: 500      # dense count features for gradient boosting
   rf_trees: 300
 
-methods: [new_template, count_lr, count_rf, count_hgb, logrobust, logformer, ours]
+methods: [new_template, count_lr, count_rf, count_hgb, logrobust, logformer, ours, ours_nonovel]
 seeds: [0, 1, 2, 3, 4]
 
 runtime:
@@ -68,8 +68,8 @@ runtime:
 output:
   root: results_track_s
 
-threshold:
-  # val_f1_prior: maximise F1 at the TRAIN anomaly rate using validation TPR/FPR (robust to the
-  #               val/test anomaly-rate shift of chronological splits). val_f1: plain val-F1 max.
-  # Both are always reported; this one is used in the prediction files.
-  rule: val_f1_prior
+novelty:
+  # causal: an event is "new" if its message never appeared in any earlier-completed window
+  #         (replayed train -> val -> test, no labels). Same meaning in every period.
+  # train_set: old V1 definition "unseen in TRAIN" (always 0 on train -> the model cannot learn it).
+  mode: causal

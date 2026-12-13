@@ -33,9 +33,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data as D  # noqa: E402
 import features as F  # noqa: E402
 import models as M  # noqa: E402
-from metrics import best_f1_threshold, binary_metrics, prior_f1_threshold  # noqa: E402
+from metrics import best_f1_threshold, binary_metrics, report_text  # noqa: E402
 
-NEURAL = ("logrobust", "logformer", "ours")
+NEURAL = ("logrobust", "logformer", "ours", "ours_nonovel")
 SEEDLESS = ("new_template", "count_lr")
 
 
@@ -78,7 +78,7 @@ def train_neural(name, emb, tens, wins, ys, cfg, seed, device) -> tuple[np.ndarr
     set_seed(seed)
     tr_cfg = cfg["training"]
     max_len = tens["train"]["codes"].shape[1]
-    model = M.build(name, emb, dict(cfg["models"][name]), max_len, wins["train"].shape[1]).to(device)
+    model = M.build(name, emb, dict(cfg["models"]["ours" if name.startswith("ours") else name]), max_len, wins["train"].shape[1]).to(device)
     lr = tr_cfg["lr_transformer"] if name != "logrobust" else tr_cfg["lr"]
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=tr_cfg["weight_decay"])
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=tr_cfg["epochs"])
@@ -177,8 +177,15 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     emb = F.encode_messages(vocab.messages, args.encoder or enc["name"], enc["batch_size"],
                             root / enc["cache_dir"], device)
     near = F.nearest_train_similarity(emb, vocab.seen_in_train)
+    nov_mode = cfg.get("novelty", {}).get("mode", "causal")
+    if nov_mode == "causal":
+        flags, ndist = F.causal_novelty(seqs, emb, device)
+    else:
+        flags, ndist = F.train_set_novelty(seqs, vocab, near)
+    newfrac = {k: float(np.mean([f.any() for f in flags[k]])) for k in D.SPLITS}
+    log(f"novelty mode={nov_mode}: share of windows with a new message {newfrac}")
     ys = {k: seqs[k].labels.astype(int) for k in D.SPLITS}
-    wraw = {k: F.window_features(seqs[k], vocab, near) for k in D.SPLITS}
+    wraw = {k: F.window_features(seqs[k], flags[k], ndist) for k in D.SPLITS}
     mu, sd = wraw["train"].mean(0), wraw["train"].std(0) + 1e-6          # TRAIN-only scaler
     wins = {k: (wraw[k] - mu) / sd for k in D.SPLITS}
 
@@ -186,17 +193,16 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
     seeds = args.seeds if args.seeds is not None else cfg["seeds"]
     counts = None
     tens = {}
-    rows, store = [], {}
+    rows, store, reports = [], {}, []
 
     prior = float(ys["train"].mean())          # TRAIN anomaly rate: known before validation/test
-    main_rule = args.threshold_rule or cfg.get("threshold", {}).get("rule", "val_f1_prior")
+    main_rule = "val_f1"
 
     def record(method, seed, pv, pt, extra=None, fixed_thr=None):
         if fixed_thr is not None:
             rules = {"fixed": fixed_thr}
         else:
-            rules = {"val_f1_prior": prior_f1_threshold(ys["val"], pv, prior, 0.5)[0],
-                     "val_f1": best_f1_threshold(ys["val"], pv, 0.5)[0]}
+            rules = {"val_f1": best_f1_threshold(ys["val"], pv, 0.5)[0]}
         tag = f"{method}_seed{seed}"
         for rule, thr in rules.items():
             m = binary_metrics(ys["test"], pt, thr)
@@ -207,6 +213,9 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
             log(f"  -> {method} seed={seed} [{rule}]: P={m['precision']:.3f} R={m['recall']:.3f} "
                 f"F1={m['f1']:.3f} FPR={m['fpr']:.4f} AUPRC={m['auprc']:.3f} (thr={thr:.4g})")
         thr = rules.get(main_rule, next(iter(rules.values())))
+        rep = report_text(ys["test"], pt, thr, f"TEST classification report | {ds} | {method} | seed {seed}")
+        (out / f"classification_report_{tag}.txt").write_text(rep)
+        reports.append(rep)
         pd.DataFrame({"Node_block_id": seqs["test"].ids, "label": ys["test"], "score": pt,
                       "prediction": (pt >= thr).astype(int), "completion_time": seqs["test"].last_time}
                      ).to_csv(out / f"test_predictions_{tag}.csv", index=False)
@@ -221,7 +230,8 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
         run_seeds = seeds[:1] if method in SEEDLESS else seeds
         if method == "new_template":
             # Classic rule: any message never seen in TRAIN -> anomaly. No tuning.
-            record(method, run_seeds[0], wraw["val"][:, 2], wraw["test"][:, 2], fixed_thr=1e-9)
+            unseen = {k: np.array([np.mean(~vocab.seen_in_train[c]) for c in seqs[k].codes]) for k in ("val", "test")}
+            record(method, run_seeds[0], unseen["val"], unseen["test"], fixed_thr=1e-9)
             continue
         if method.startswith("count_"):
             if counts is None:
@@ -233,13 +243,19 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
                 record(method, s, pv, pt)
             continue
         if method in NEURAL:
-            compressed = method == "ours"
+            compressed = method.startswith("ours")
             key = "compressed" if compressed else "raw"
             if key not in tens:
                 ml = cfg["sequence"]["max_len_compressed" if compressed else "max_len_raw"]
-                tens[key] = {k: F.pad_sequences(seqs[k], vocab, near, ml, compressed) for k in D.SPLITS}
+                tens[key] = {k: F.pad_sequences(seqs[k], flags[k], ndist, ml, compressed) for k in D.SPLITS}
+            t_in, w_in = tens[key], wins
+            if method == "ours_nonovel":  # ablation: same model, novelty channels removed
+                t_in = {k: {**v, "num": v["num"] * np.array([1, 1, 0, 0], np.float32)} for k, v in tens[key].items()}
+                w_in = {k: v.copy() for k, v in wins.items()}
+                for v in w_in.values():
+                    v[:, F.NOVELTY_WINDOW_COLS] = 0.0
             for s in run_seeds:
-                pv, pt, info = train_neural(method, emb, tens[key], wins, ys, cfg, s, device)
+                pv, pt, info = train_neural(method, emb, t_in, w_in, ys, cfg, s, device)
                 D.save_json(out / f"training_{method}_seed{s}.json", info)
                 record(method, s, pv, pt, {"params": info["params"]})
             if len(run_seeds) > 1:  # seed ensemble: mean probability, threshold again on VALIDATION
@@ -249,7 +265,7 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
         raise ValueError(f"Unknown method {method}")
 
     res = pd.DataFrame(rows)
-    metr = ["precision", "recall", "f1", "macro_f1", "fpr", "auroc", "auprc"]
+    metr = ["precision", "recall", "f1", "precision_0", "recall_0", "f1_0", "macro_f1", "fpr", "auroc", "auprc"]
     g = res.groupby(["method", "threshold_rule"], sort=False)
     summ = g[metr].agg(["mean", "std"])
     summ.columns = [f"{a}_{b}" for a, b in summ.columns]
@@ -260,6 +276,8 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
                                         "torch": torch.__version__, "python": platform.python_version(),
                                         "protocol": "train=fit, val=early stop + threshold, test=scored once",
                                         "main_threshold_rule": main_rule, "train_prevalence": prior})
+    (out / "classification_reports_test.txt").write_text("\n\n".join(reports))
+    log("\n\n" + "\n\n".join(reports))
     log(f"train prevalence={prior:.4f} val={ys['val'].mean():.4f} test={ys['test'].mean():.4f}")
     log("\n" + summ[["method", "threshold_rule", "n_seeds", "precision_mean", "recall_mean", "f1_mean", "f1_std", "auprc_mean"]]
         .round(4).to_string(index=False))
@@ -276,8 +294,6 @@ def main(argv=None) -> None:
     p.add_argument("--dataset-root", default=None)
     p.add_argument("--output-root", default=None)
     p.add_argument("--message-source", choices=["template", "content_masked"], default=None)
-    p.add_argument("--threshold-rule", choices=["val_f1_prior", "val_f1"], default=None,
-                   help="rule used for the prediction files (both rules are always reported)")
     p.add_argument("--encoder", default=None, help="override encoder name ('mock' for tests)")
     args = p.parse_args(argv)
     cfg = yaml.safe_load(Path(args.config).read_text())

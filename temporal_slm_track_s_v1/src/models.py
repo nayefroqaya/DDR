@@ -103,6 +103,6 @@ def build(name, emb, cfg, max_len, n_win):
         return LogRobustNet(emb, **cfg)
     if name == "logformer":
         return LogFormerNet(emb, max_len, **cfg)
-    if name == "ours":
+    if name in ("ours", "ours_nonovel"):
         return OursNet(emb, max_len, n_win, **cfg)
     raise ValueError(name)

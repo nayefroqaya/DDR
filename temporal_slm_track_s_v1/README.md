@@ -64,12 +64,12 @@ cached in `cache_embeddings/`.
   "Unseen message" and "nearest train message" features compare only with TRAIN.
 - The sequence label is the max of the event labels (same as before). Test predictions are
   written in completion order.
-- Two validation threshold rules are always reported (column `threshold_rule`):
-  `val_f1_prior` (default, used in the prediction files) maximises the F1 expected at the TRAIN
-  anomaly rate, computed from validation TPR/FPR, so it does not break when validation is much more
-  or less anomaly-dense than test. `val_f1` is plain max F1 on validation. In chronological splits
-  the anomaly rate moves a lot between periods, and plain `val_f1` can sit too low: high recall
-  with many false alarms.
+- The threshold is the one with the best anomaly-class F1 on validation (`val_f1`).
+- Novelty features are time-causal (`novelty.mode: causal`): windows are replayed in completion
+  order (train, then val, then test). An event counts as "new" if its message never appeared in an
+  earlier-completed window. Its distance is to the closest message that appeared before it. This
+  needs no labels, and it means the same thing in train as in test. The old "unseen in TRAIN"
+  definition was always 0 on train, so the model never learned what to do with it.
 - Thresholds are never picked on test. `new_template` uses its fixed classic rule (any message
   not seen in train means anomaly).
 
@@ -84,6 +84,7 @@ cached in `cache_embeddings/`.
 | `logrobust` | LogRobust architecture (BiLSTM + attention over semantic event vectors). MiniLM vectors replace FastText+TF-IDF. |
 | `logformer` | LogFormer-style Transformer encoder over semantic event vectors, trained on the target system only (no cross-system pre-training or adapters) |
 | `ours` | Transformer over compressed event runs. Each step has its MiniLM vector plus a repeat count, time gap, unseen flag and distance to the nearest train message. A CLS token is fused with window features (length, diversity, novelty, time span). |
+| `ours_nonovel` | ablation: `ours` with the novelty channels removed |
 | `*_ens5` | the mean probability of the 5 seeds, with the threshold picked again on validation |
 
 `logrobust` and `logformer` are re-implementations on your exact PKLs, so every method sees
@@ -97,6 +98,9 @@ re-implementations, and cite the published numbers separately as context.
 - `results_per_seed.csv`: one row per method and seed with P, R, F1, macro-F1, FPR, AUROC,
   AUPRC, TP/FP/FN/TN, validation F1 and the threshold.
 - `results_summary.csv`: mean ± std over seeds.
+- `classification_report_<method>_seed<k>.txt` and `classification_reports_test.txt`: the per-class
+  TEST report (class 0 normal, class 1 anomaly: precision, recall, F1, support, macro and weighted
+  averages) plus the confusion matrix. These are also printed at the end of each run.
 - `test_predictions_<method>_seed<k>.csv`: id, label, score, prediction and completion time.
 - `training_<method>_seed<k>.json`: per-epoch loss and validation AUPRC.
 - `ALL_RESULTS.csv` (from `src/collect.py`): one table for every dataset.

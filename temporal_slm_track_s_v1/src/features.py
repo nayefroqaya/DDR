@@ -60,6 +60,55 @@ def nearest_train_similarity(emb: np.ndarray, seen: np.ndarray, chunk: int = 409
     return sim
 
 
+# ----------------------------------------------------------------------------- novelty
+def causal_novelty(seqs: Dict[str, SeqSet], emb: np.ndarray, device: str = "cpu", chunk: int = 2048):
+    """Time-causal, label-free novelty, defined the same way in TRAIN, VAL and TEST.
+
+    Windows are replayed in completion order (train, then val, then test). An event is "new" if
+    its message never occurred in any earlier-completed window. A message's novelty distance is
+    1 - cosine similarity to the closest message that appeared before it. Unlike "unseen in
+    TRAIN" (always 0 on train, so the model never learns what it means), this feature has the
+    same meaning in every period, so the classifier learns how to use it.
+    """
+    import torch
+    V = emb.shape[0]
+    first = np.full(V, np.iinfo(np.int64).max, np.int64)
+    g = 0
+    for k in ("train", "val", "test"):
+        for c in seqs[k].codes:
+            u = np.unique(c)
+            new = u[first[u] == np.iinfo(np.int64).max]
+            first[new] = g
+            g += 1
+    flags, g = {}, 0
+    for k in ("train", "val", "test"):
+        fl = []
+        for c in seqs[k].codes:
+            fl.append(first[c] == g)
+            g += 1
+        flags[k] = fl
+    dist = np.ones(V, np.float32)
+    dev = device if device != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
+    E = torch.as_tensor(emb, device=dev)
+    F_ = torch.as_tensor(first, device=dev)
+    for s0 in range(0, V, chunk):
+        rows = slice(s0, min(V, s0 + chunk))
+        sim = E[rows] @ E.T
+        earlier = F_[None, :] < F_[rows][:, None]
+        sim = sim.masked_fill(~earlier, -2.0)
+        best = sim.max(1).values.clamp(min=-1.0)
+        d = (1.0 - best).clamp(0, 2).cpu().numpy()
+        d[~earlier.any(1).cpu().numpy()] = 1.0
+        dist[rows] = d
+    return flags, dist
+
+
+def train_set_novelty(seqs: Dict[str, SeqSet], vocab: Vocab, near_sim: np.ndarray):
+    """Old definition (V1): unseen in TRAIN. Kept only for comparison."""
+    flags = {k: [~vocab.seen_in_train[c] for c in seqs[k].codes] for k in seqs}
+    return flags, (1.0 - near_sim).astype(np.float32)
+
+
 # ----------------------------------------------------------------------------- tensors
 def compress(codes: np.ndarray, dts: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Merge consecutive duplicate messages: (codes, repeat counts, summed gap)."""
@@ -79,34 +128,35 @@ def _fit_len(arr: np.ndarray, max_len: int) -> np.ndarray:
     return np.r_[arr[:h], arr[-(max_len - h):]]
 
 
-def pad_sequences(s: SeqSet, vocab: Vocab, near_sim: np.ndarray, max_len: int,
+def pad_sequences(s: SeqSet, flags: List[np.ndarray], ndist: np.ndarray, max_len: int,
                   compressed: bool) -> Dict[str, np.ndarray]:
     n = len(s.ids)
     codes = np.zeros((n, max_len), np.int64)          # 0 = padding; message i -> i + 1
-    num = np.zeros((n, max_len, 4), np.float32)       # log count, log gap, unseen flag, 1 - nn sim
+    num = np.zeros((n, max_len, 4), np.float32)       # log count, log gap, new flag, novelty distance
     mask = np.zeros((n, max_len), bool)
-    for i, (c, d) in enumerate(zip(s.codes, s.dts)):
+    for i, (c, d, f) in enumerate(zip(s.codes, s.dts, flags)):
         if compressed:
+            starts = np.flatnonzero(np.r_[True, c[1:] != c[:-1]]) if len(c) else np.zeros(0, int)
             c, cnt, gap = compress(c, d)
+            f = np.maximum.reduceat(f.astype(np.int8), starts).astype(bool) if len(starts) else f
         else:
             cnt, gap = np.ones(len(c), np.float32), d
-        c, cnt, gap = (_fit_len(a, max_len) for a in (c, cnt, gap))
+        c, cnt, gap, f = (_fit_len(a, max_len) for a in (c, cnt, gap, f))
         L = len(c)
         codes[i, :L] = c + 1
         num[i, :L, 0] = np.log1p(cnt)
         num[i, :L, 1] = np.log1p(gap)
-        num[i, :L, 2] = ~vocab.seen_in_train[c]
-        num[i, :L, 3] = 1.0 - near_sim[c]
+        num[i, :L, 2] = f
+        num[i, :L, 3] = f * ndist[c]
         mask[i, :L] = True
     return {"codes": codes, "num": num, "mask": mask}
 
 
-def window_features(s: SeqSet, vocab: Vocab, near_sim: np.ndarray) -> np.ndarray:
+def window_features(s: SeqSet, flags: List[np.ndarray], ndist: np.ndarray) -> np.ndarray:
     """Per-sequence summary: length, diversity, novelty. Used by ours and count_hgb."""
     rows = []
-    for c, d in zip(s.codes, s.dts):
-        unseen = ~vocab.seen_in_train[c]
-        dist = 1.0 - near_sim[c]
+    for c, d, unseen in zip(s.codes, s.dts, flags):
+        dist = unseen * ndist[c]
         rows.append([np.log1p(len(c)), len(np.unique(c)) / max(len(c), 1), unseen.mean(),
                      np.log1p(unseen.sum()), float(dist.max()) if len(c) else 0.0,
                      float(dist.mean()) if len(c) else 0.0,
@@ -114,8 +164,9 @@ def window_features(s: SeqSet, vocab: Vocab, near_sim: np.ndarray) -> np.ndarray
     return np.asarray(rows, np.float32)
 
 
-WINDOW_FEATURE_NAMES = ["log_len", "distinct_ratio", "unseen_frac", "log_unseen_n",
+WINDOW_FEATURE_NAMES = ["log_len", "distinct_ratio", "new_frac", "log_new_n",
                         "max_novel_dist", "mean_novel_dist", "log_span_s", "log_max_gap_s"]
+NOVELTY_WINDOW_COLS = [2, 3, 4, 5]
 
 
 def count_matrix(s: SeqSet, vocab: Vocab) -> sparse.csr_matrix:

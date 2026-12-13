@@ -45,8 +45,21 @@ def binary_metrics(y: np.ndarray, score: np.ndarray, thr: float) -> dict:
     f1n = 2 * pn * rn / (pn + rn) if pn + rn else 0.0
     both = 0 < y.sum() < len(y)
     return {"precision": p, "recall": r, "f1": f1, "macro_f1": (f1 + f1n) / 2,
+            "precision_0": pn, "recall_0": rn, "f1_0": f1n,
             "fpr": fp / (fp + tn) if fp + tn else 0.0,
             "auroc": float(roc_auc_score(y, score)) if both else float("nan"),
             "auprc": float(average_precision_score(y, score)) if both else float("nan"),
             "tp": tp, "fp": fp, "fn": fn, "tn": tn, "prevalence": float(y.mean()) if len(y) else 0.0,
             "threshold": thr}
+
+
+def report_text(y: np.ndarray, score: np.ndarray, thr: float, title: str) -> str:
+    """sklearn-style per-class report (0 = normal, 1 = anomaly) + confusion matrix."""
+    from sklearn.metrics import classification_report, confusion_matrix
+    pred = (score >= thr).astype(int)
+    rep = classification_report(y, pred, labels=[0, 1], target_names=["0 (normal)", "1 (anomaly)"],
+                                digits=4, zero_division=0)
+    cm = confusion_matrix(y, pred, labels=[0, 1])
+    return (f"{title}\nthreshold={thr:.6g}\n{rep}\nconfusion matrix (rows = true, cols = predicted)\n"
+            f"              pred 0    pred 1\ntrue 0  {cm[0, 0]:>10,} {cm[0, 1]:>9,}\n"
+            f"true 1  {cm[1, 0]:>10,} {cm[1, 1]:>9,}\n")

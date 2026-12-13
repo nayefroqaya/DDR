@@ -99,12 +99,15 @@ def test_pipeline(proj):
     out = proj / "results_track_s" / "SYN"
     res = pd.read_csv(out / "results_per_seed.csv")
     summ = pd.read_csv(out / "results_summary.csv")
-    assert {"val_f1", "val_f1_prior", "fixed"} == set(summ["threshold_rule"])
+    assert {"val_f1", "fixed"} == set(summ["threshold_rule"])
     assert (out / "val_predictions_ours_seed0.csv").exists()
+    rep = (out / "classification_report_ours_seed0.txt").read_text()
+    assert "0 (normal)" in rep and "1 (anomaly)" in rep and "confusion matrix" in rep
+    assert (out / "classification_reports_test.txt").exists()
     expected = {"new_template", "count_lr", "count_rf", "count_hgb", "logrobust", "logformer", "ours",
-                "logrobust_ens2", "logformer_ens2", "ours_ens2"}
+                "logrobust_ens2", "logformer_ens2", "ours_ens2", "ours_nonovel"}
     assert expected <= set(res["method"]), set(res["method"])
-    assert len(res[res.method == "ours"]) == 4  # 2 seeds x 2 threshold rules
+    assert len(res[res.method == "ours"]) == 2
     pred = pd.read_csv(out / "test_predictions_ours_seed0.csv")
     assert pred["Node_block_id"].str.startswith("te_").all() and len(pred) == 200
     best = summ["f1_mean"].max()
