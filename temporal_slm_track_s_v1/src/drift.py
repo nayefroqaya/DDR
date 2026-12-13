@@ -20,10 +20,14 @@ from __future__ import annotations
 import numpy as np
 
 
-def novelty_signal(code_lists, known: np.ndarray, near_sim: np.ndarray = None, s_min=None) -> np.ndarray:
+def novelty_signal(code_lists, known: np.ndarray, near_sim: np.ndarray = None, s_min=None,
+                   update: bool = True) -> np.ndarray:
     """known: bool per message, UPDATED in place as the stream is replayed.
 
     s_min=None : share of events whose message was never seen before.
+    update=False ("fixed" mode): the known set is NOT extended while replaying, so the signal is the
+                 persistent share of messages outside the reference vocabulary (a level shift that
+                 stays after a format change), instead of a one-off burst of first occurrences.
     s_min=x    : share of events whose message was never seen before AND is a close variant
                  (cosine >= x) of a TRAIN message, i.e. a known event written in a new format.
                  Genuinely new content (no close train message) does not count, so the natural
@@ -37,7 +41,8 @@ def novelty_signal(code_lists, known: np.ndarray, near_sim: np.ndarray = None, s
             if close is not None:
                 new &= close[c]
             out[i] = float(new.mean())
-            known[c] = True
+            if update:
+                known[c] = True
     return out
 
 
@@ -61,9 +66,10 @@ def alarms(stat: np.ndarray, theta: float, persistence: int) -> np.ndarray:
     return out
 
 
-def calibrate_theta(val_codes, seen_train: np.ndarray, cfg: dict, near_sim=None, s_min=None) -> tuple[float, np.ndarray]:
+def calibrate_theta(val_codes, seen_train: np.ndarray, cfg: dict, near_sim=None, s_min=None,
+                    mode: str = "causal") -> tuple[float, np.ndarray]:
     known = seen_train.copy()
-    sig = novelty_signal(val_codes, known, near_sim, s_min)
+    sig = novelty_signal(val_codes, known, near_sim, s_min, update=(mode == "causal"))
     st = jump_stat(sig, cfg["recent"], cfg["reference"])
     warm = cfg["recent"] + cfg["reference"]
     body = st[warm:] if len(st) > warm + 10 else st
@@ -72,11 +78,12 @@ def calibrate_theta(val_codes, seen_train: np.ndarray, cfg: dict, near_sim=None,
 
 
 def stream_alarms(prefix_codes, codes, start_known: np.ndarray, theta: float, cfg: dict,
-                  near_sim=None, s_min=None) -> np.ndarray:
-    """Alarms for `codes`, with `prefix_codes` (e.g. the validation stream) replayed first as context."""
+                  near_sim=None, s_min=None, mode: str = "causal") -> np.ndarray:
+    """Alarms for `codes`, with `prefix_codes` (e.g. the validation stream) replayed first as context.
+    mode "fixed": the context stream extends the reference vocabulary, the scored stream does not."""
     known = start_known.copy()
-    s1 = novelty_signal(prefix_codes, known, near_sim, s_min) if prefix_codes else np.zeros(0)
-    s2 = novelty_signal(codes, known, near_sim, s_min)
+    s1 = novelty_signal(prefix_codes, known, near_sim, s_min, update=True) if prefix_codes else np.zeros(0)
+    s2 = novelty_signal(codes, known, near_sim, s_min, update=(mode == "causal"))
     st = jump_stat(np.r_[s1, s2], cfg["recent"], cfg["reference"])
     return alarms(st, theta, cfg["persistence"])[len(s1):]
 

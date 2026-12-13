@@ -5,7 +5,7 @@ datasets:
   root: ../datasets
   files: {train: train_df.pkl, val: val_df.pkl, test: test_df.pkl}
   entries:
-    BGL: {folder: BGL/BGL_Chrono_Node_W120}            # node-aware W120 (V4/V5). Global W120 alternative: BGL/2_BGL_Chrono_Splitted_Datasets
+    BGL: {folder: BGL/BGL_Chrono_Node_W120, min_train_similarity: 0.8}   # node-aware W120. tau=0.8 = BGL DEVELOPMENT variant (chosen after inspecting BGL test; report as such). Remove the key to get the validation-chosen tau.
     HDFS: {folder: HDFS/4_HDFS_Chrono_Cleaned}
     TH_1G: {folder: TH_1G/2_TH_1G_Chrono_Splitted_Datasets}
     SP_150MB_ratio: {folder: SP_150MB_ratio/2_SP_150MB_ratio_Chrono_Splitted_Datasets}

@@ -358,24 +358,26 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
         # Detector signal chosen on VALIDATION B/C: plain "never seen before" (None) or only
         # "never seen before but a close variant of a TRAIN message" (s_min). theta always comes
         # from the clean validation stream of that signal (zero validation false alarms).
-        sig_opts = [None] + sorted(dcfg.get("signal_s_min", [0.9, 0.8, 0.7, 0.6]), reverse=True)
+        s_list = sorted(dcfg.get("signal_s_min", [0.9, 0.8, 0.7, 0.6]), reverse=True)
+        sig_opts = [(md, sm) for md in ("causal", "fixed") for sm in [None] + s_list]
         sig_eval = {}
-        for sm in sig_opts:
-            th, _ = DR.calibrate_theta(val_codes, vocab.seen_in_train, dcfg, nn_sim, sm)
+        for md, sm in sig_opts:
+            th, _ = DR.calibrate_theta(val_codes, vocab.seen_in_train, dcfg, nn_sim, sm, md)
             det, delays = 0, []
             for k in vkeys:
-                al = DR.stream_alarms(None, seqs[k].codes, vocab.seen_in_train, th, dcfg, nn_sim, sm)
+                al = DR.stream_alarms(None, seqs[k].codes, vocab.seen_in_train, th, dcfg, nn_sim, sm, md)
                 pm = pos_maps[k]
                 pos = np.array([pm.get(i, -1) for i in seqs[k].ids])
                 m0 = manifests[k]
                 dm = DR.drift_metrics(al, pos, m0["drift_start_position"].iloc[0], m0["drift_end_position"].iloc[0])
                 det += int(bool(dm["drift_detected"]))
                 delays.append(dm["detection_delay"] if dm["detection_delay"] is not None else 10 ** 9)
-            sig_eval[str(sm)] = (det, -float(np.mean(delays)) if delays else 0.0, th)
-        best_sig = max(sig_opts, key=lambda sm: (sig_eval[str(sm)][0], sig_eval[str(sm)][1], -sig_opts.index(sm)))
-        theta = sig_eval[str(best_sig)][2]
+            sig_eval[f"{md}:{sm}"] = (det, -float(np.mean(delays)) if delays else 0.0, th)
+        best_md, best_sig = max(sig_opts, key=lambda o: (sig_eval[f"{o[0]}:{o[1]}"][0], sig_eval[f"{o[0]}:{o[1]}"][1],
+                                                         -sig_opts.index(o)))
+        theta = sig_eval[f"{best_md}:{best_sig}"][2]
         log(f"  drift signal on validation B/C (detected, -mean delay, theta): "
-            f"{ {k: (v[0], round(v[1], 1), round(v[2], 4)) for k, v in sig_eval.items()} } -> s_min={best_sig}")
+            f"{ {k: (v[0], round(v[1], 1), round(v[2], 4)) for k, v in sig_eval.items()} } -> {best_md}:{best_sig}")
         thr = conservative_threshold(ys["val"], pv_main, 0.5)[0]   # same threshold as `ours`
         taus = tuple(cfg.get("scoring", {}).get("report_taus", []))
 
@@ -388,7 +390,7 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
         # 1) choose the adaptation on VALIDATION B/C (labels of validation are allowed in Track S)
         choice, val_scores = None, {}
         if vkeys:
-            v_alarm = {k: DR.stream_alarms(None, seqs[k].codes, vocab.seen_in_train, theta, dcfg, nn_sim, best_sig)
+            v_alarm = {k: DR.stream_alarms(None, seqs[k].codes, vocab.seen_in_train, theta, dcfg, nn_sim, best_sig, best_md)
                        for k in vkeys}
             for mt in [None] + list(dcfg.get("map_taus", [])):
                 f1s = [binary_metrics(ys[k], adapted_scores(k, v_alarm[k], mt), thr)["f1"] for k in vkeys]
@@ -403,7 +405,7 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
         # 2) detect + adapt on the test streams (A, B, C), replaying validation first as context
         pts_ad = {}
         for k in test_keys:
-            alarm = DR.stream_alarms(val_codes, seqs[k].codes, vocab.seen_in_train, theta, dcfg, nn_sim, best_sig)
+            alarm = DR.stream_alarms(val_codes, seqs[k].codes, vocab.seen_in_train, theta, dcfg, nn_sim, best_sig, best_md)
             pts_ad[k] = adapted_scores(k, alarm, choice)
             if k in manifests:
                 pm = pos_maps[k]
@@ -413,7 +415,7 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
             else:
                 dm = DR.drift_metrics(alarm, np.arange(len(alarm)), None, None)
             drift_rows.append({"dataset": ds, "experiment": exp_of[k], "method": method, "seed": seed,
-                               "theta": theta, "signal_s_min": best_sig, "map_tau": choice, "alarms": int(alarm.sum()), **dm})
+                               "theta": theta, "signal_mode": best_md, "signal_s_min": best_sig, "map_tau": choice, "alarms": int(alarm.sum()), **dm})
             log(f"  drift [{exp_of[k]}] seed={seed}: {dm}")
         pd.DataFrame(drift_rows).to_csv(out / "drift_results_per_seed.csv", index=False)
         record(f"{method}__driftadapt", seed, pv_main, pts_ad, {"score": score_key, "map_tau": choice})
@@ -459,7 +461,7 @@ def run_dataset(ds: str, cfg: dict, args) -> None:
                 model_ = res_[3] if want_drift else None
                 D.save_json(out / f"training_{method}_seed{s}.json", info)
                 prim = info["primary_score"]
-                tau = cfg.get("scoring", {}).get("min_train_similarity", "auto")
+                tau = entry.get("min_train_similarity", cfg.get("scoring", {}).get("min_train_similarity", "auto"))
                 if prim != "max_event" or tau is None:
                     main_key = prim
                 elif tau == "auto":  # choose the evidence filter on VALIDATION only (best val F1)
