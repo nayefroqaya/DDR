@@ -1,0 +1,6 @@
+Local CPU tests with synthetic data and mock semantic encoder:
+PASS python tests/test_lengthaware.py (padding invariance, all-BOS history, inverse-length weighting, train-only context truncation, conditional score scaling and fallback, local length prototypes, BGL/HDFS end-to-end, saved scoring replay, normal-only selection independence, validation-only stops before test scoring)
+PASS python tests/test_lengthaware_node.py (interleaved-node preprocessing, strict node/event audits, end-to-end V5)
+PASS python tests/test_anomaly_v4.py (V4 compatibility regression)
+PASS Python syntax checks
+Not tested: actual log datasets, real MiniLM, GPU training, drift B/C (unsupported).

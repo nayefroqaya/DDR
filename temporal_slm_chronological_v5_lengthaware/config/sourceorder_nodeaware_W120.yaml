@@ -1,0 +1,55 @@
+paths:
+  source_csv: ../datasets/{dataset}/{dataset}.log_structured.csv
+  output_dir: ../datasets/{dataset}/{dataset}_Chrono_Node_W120
+preprocessing:
+  split_ratios:
+  - 0.6
+  - 0.1
+  - 0.3
+  window_size: 120
+  stride: 120
+  node_column: Node
+timestamp:
+  column: null
+  candidates:
+  - Timestamp
+  - timestamp
+  - DateTime
+  - Datetime
+  - datetime
+  - TimeStamp
+  - time_stamp
+  date_time_pairs:
+  - - Date
+    - Time
+  - - date
+    - time
+  min_parse_ratio: 0.95
+  fallback_order_columns:
+  - LineId
+  - line_id
+  allow_source_row_fallback: true
+labels:
+  event_label_candidates:
+  - Label
+  - label
+  - BinaryLabel
+  - is_anomaly
+  - Anomaly
+  sequence_label_candidates:
+  - Label
+  - label
+  - BinaryLabel
+hdfs:
+  id_candidates:
+  - Node_block_id
+  - BlockId
+  - block_id
+  - blk_id
+  content_column: Content
+  block_regex: (blk_-?\d+)
+  label_files:
+  - anomaly_label.csv
+  - HDFS_anomaly_label.csv
+validation:
+  calibration_fraction: 0.5
