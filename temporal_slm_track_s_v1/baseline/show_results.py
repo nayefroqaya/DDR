@@ -26,6 +26,8 @@ def main(argv=None):
     ap.add_argument("--ours-root", default=str(PROJ / "results_track_s_abc"))
     ap.add_argument("--rule", default="val_f1_conservative", help="baseline threshold rule (ours always val_f1_conservative)")
     ap.add_argument("--datasets", nargs="+", default=DATASETS)
+    ap.add_argument("--methods", nargs="+", default=None,
+                    help="filter, e.g. deeplog logrobust neurallog logformer ours ours__driftadapt")
     ap.add_argument("--out", default=None, help="optional CSV with all rows")
     a = ap.parse_args(argv)
     allrows, drows = [], []
@@ -43,6 +45,8 @@ def main(argv=None):
             print(f"[skip] {ds}: no results")
             continue
         r = pd.concat(parts, ignore_index=True)
+        if a.methods:
+            r = r[r.method.isin(a.methods)]
         g = r.groupby(["method", "experiment"]).agg(
             n=("seed", "size"), P=("precision", "mean"), R=("recall", "mean"), F1=("f1", "mean"),
             F1_std=("f1", lambda v: float(np.std(v))), AUPRC=("auprc", "mean"),
@@ -65,6 +69,9 @@ def main(argv=None):
         fdb = Path(a.root) / ds / "drift_baselines.csv"
         if fdb.exists():
             dl.append(pd.read_csv(fdb))
+        if a.methods:   # drift detectors: adwin, page_hinkley, ours
+            dl = [x[x.detector.isin(a.methods)] for x in dl]
+            dl = [x for x in dl if len(x)]
         if dl:
             d = pd.concat(dl, ignore_index=True)
             d["det"] = d.drift_detected.map(lambda v: np.nan if pd.isna(v) else float(str(v).lower() in ("true", "1", "1.0")))
