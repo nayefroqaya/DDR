@@ -1,0 +1,85 @@
+# Baselines in their ORIGINAL form (architecture + default hyper-parameters from the paper or the
+# official code). Data, splits, windows, A/B/C drift scenarios and threshold rules come from the main
+# config (../config/track_s.yaml), so the comparison with our method is like-for-like.
+# Only data-fit changes are allowed; each one is marked DATA-FIT and listed in README.md.
+main_config: ../config/track_s.yaml
+output_root: results_baselines          # inside the project folder (next to results_track_s_abc)
+seeds: [0, 1, 2, 3, 4]
+methods: [deeplog, logrobust, neurallog, logformer]
+drift_detectors: [adwin, page_hinkley, kswin]
+
+deeplog:   # Du et al., CCS 2017 (no official code). Paper: 2 LSTM layers, 64 memory units, h=10, g=9, one-hot keys.
+  layers: 2
+  hidden: 64
+  history: 10          # h
+  top_g: 9             # g (original decision rule, reported as threshold_rule "original")
+  # Paper gives no optimiser settings -> LogADEmpirical (Le & Zhang, ICSE 2022) defaults for DeepLog:
+  lr: 0.001
+  batch_size: 1024
+  max_epochs: 100
+  patience: 10         # early stop on next-key loss of NORMAL validation windows
+  max_train_samples: null   # null = all (key, history) pairs from normal TRAIN windows
+
+logrobust: # Zhang et al., ESEC/FSE 2019 (no official code). Paper: FastText 300-d Common Crawl + TF-IDF, attention Bi-LSTM,
+           # SGD lr 0.01, momentum 0.9, weight decay 1e-4, batch 128, 10 epochs, cross-entropy.
+  word_vectors: ../assets/crawl-300d-2M.vec   # relative to the project folder; see download_assets.sh
+  hidden: 128          # NOT given in the paper -> common reproductions (deep-loglizer / LogADEmpirical) use 100-128
+  layers: 2            # NOT given in the paper -> LogADEmpirical robustlog uses 2
+  dropout: 0.5         # LogADEmpirical robustlog
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0001
+  batch_size: 128
+  epochs: 10
+  max_len: 120         # DATA-FIT: the paper uses whole HDFS sessions; we use our windows (W120), HDFS blocks capped at 120
+
+neurallog: # Le & Zhang, ASE 2021, official code github.com/vanhoanglepsa/NeuralLog (demo/NeuralLog.py)
+  bert: bert-base-uncased   # mean of last hidden layer over the cleaned raw message (no log parsing)
+  embed_dim: 768
+  num_heads: 12
+  ff_dim: 2048
+  dropout: 0.1
+  lr: 0.0003           # AdamW, 10% linear warm-up then linear decay (tf-models create_optimizer)
+  weight_decay: 0.01   # tf-models AdamW default weight_decay_rate
+  batch_size: 256
+  epochs: 10
+  patience: 5          # EarlyStopping(val_loss, patience=5, restore_best_weights=True)
+  balance_neg_per_pos: 5   # mode='balance': keep at most 5 normal windows per anomalous TRAIN window
+  max_len: 120         # DATA-FIT: original max_len 75 for 20-line windows; our windows have 120 lines
+  bert_batch_size: 256
+  micro_batch: 64      # gradient accumulation inside each batch of 256 (memory only; same update). Raise on large GPUs.
+
+logformer: # Guo et al., AAAI 2024, official code github.com/HC-Guo/LogFormer (model.py, train_transformer.py, tune_transformer.py)
+  sentence_encoder: sentence-transformers/distilbert-base-nli-mean-tokens   # preprocess_*.py
+  dim: 768
+  nhead: 8
+  num_layers: 1
+  dim_feedforward: 3072
+  adapter_size: 64
+  dropout: 0.1
+  batch_size: 64
+  grad_clip: 0.5
+  pretrain: {lr: 0.00005, epochs: 5}     # train_transformer.py, mode=classifier (checkpoint name in tune_transformer.py: 5e-05)
+  tune: {lr: 0.00001, epochs: 20, mode: adapter}   # tune_transformer.py defaults
+  # Pre-train on ANOTHER log dataset (paper: pre-train on a source system, adapter-tune on the target).
+  # Only the source TRAIN split is used.
+  pretrain_source: {BGL: HDFS, TH_1G: HDFS, SP_150MB_ratio: HDFS, HDFS: BGL}
+  window_size: 120     # DATA-FIT: original 20-line windows; ours have 120 lines (HDFS blocks: first 120 events, as in their DataGenerator)
+
+drift:     # label-free detectors on the same per-window novelty signal as our detector (src/drift.py)
+  signal_s_min: [0.9, 0.8, 0.7, 0.6]   # same signal variants as ours, chosen on VALIDATION B/C
+  adwin:
+    deltas: [0.002, 0.001, 0.0001, 0.00001, 0.000001, 0.00000001, 0.0000000001]   # 0.002 = Bifet & Gavalda default
+    max_window: 5000   # bounded exact ADWIN (original uses exponential-histogram compression)
+    min_sub_window: 5
+    clock: 1           # check for change at every window
+  page_hinkley:        # Page (1954) / Mouss et al.; defaults as in river: delta 0.005, alpha 0.9999, min_instances 30
+    delta: 0.005
+    alpha: 0.9999
+    min_instances: 30
+    margin: 0.02       # lambda = highest PH statistic on the clean VALIDATION stream + margin (as ours)
+  kswin:               # Raab et al. (Neurocomputing 2020); river.drift.KSWIN defaults: alpha 0.005, window 100, stat 30
+    alphas: [0.005, 0.001, 0.0001, 0.00001, 0.000001, 0.00000001, 0.0000000001]   # 0.005 = river default
+    window_size: 100
+    stat_size: 30
+    seed: 0            # river's default is seed=None (unseeded); fixed here so runs are reproducible
