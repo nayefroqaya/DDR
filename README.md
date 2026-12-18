@@ -55,13 +55,6 @@ We use four public log datasets. All of them come from the
 [Loghub](https://github.com/logpai/loghub) collection (He et al., ISSRE 2023), where the raw logs
 and labels can be downloaded.
 
-| Dataset | System | Labels | Windowing | Test anomaly share (windows) | Role |
-|---|---|---|---|---|---|
-| **BGL** | Blue Gene/L supercomputer, Lawrence Livermore National Labs | per line (alert tags) | 120 lines per node (node-aware) | 12.2% | development dataset (tau chosen here) |
-| **HDFS** | Hadoop Distributed File System on 200+ Amazon EC2 nodes | per block only | one window per block id | 2.2% | held-out test dataset |
-| **Thunderbird** (`TH_1G`) | Thunderbird supercomputer, Sandia National Labs; ~1 GB subset | per line (alert tags) | 120 consecutive lines | 93.7% | held-out test dataset |
-| **Spirit** (`SP_150MB_ratio`) | Spirit supercomputer, Sandia National Labs; ~150 MB subset | per line (alert tags) | 120 consecutive lines | 77.4% | held-out test dataset |
-
 A window is anomalous if at least one of its events is anomalous. HDFS has no per-line labels,
 so the evidence gate does not apply to it and the window head is used instead.
 
