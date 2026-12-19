@@ -327,4 +327,3 @@ Each anomaly metric is computed separately over the complete test stream for eac
 
 Nayef Roqaya and Thorsten Papenbrock. *DRFADLS: Drift-Aware Log Anomaly Detection with Evidence-Gated Language Models.* Manuscript, 2026.
 
-When available, cite the final published article and the tagged code release. Cite the original baseline papers and dataset sources when reusing their implementations or data.
