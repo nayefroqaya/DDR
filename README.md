@@ -1,27 +1,42 @@
 # DRFADLS: Drift-Aware Log Anomaly Detection with Evidence-Gated Language Models
 
-DRFADLS integrates supervised log anomaly detection, label-free drift monitoring, and semantic adaptation. The anomaly model is trained on historical data and remains fixed during chronological stream replay. Drift detection and adaptation require no additional operational labels or model retraining. The experiments simulate sequential monitoring in an offline environment.
+**Research implementation and reproducibility guide**
 
-## 1. Method overview
+DRFADLS addresses log anomaly detection under evolving message formats through supervised anomaly scoring, label-free drift monitoring, and alarm-triggered semantic adaptation. Its evidence gate controls which event predictions can directly determine the anomaly score; semantic message reassignment allows the trained model to handle sufficiently similar reformulations without retraining.
 
-A frozen sentence encoder (MiniLM, `all-MiniLM-L6-v2`) embeds log messages. Cosine similarity to the nearest training message provides semantic evidence for anomaly scoring and message reassignment, and can optionally refine the drift signal.
+This repository contains the proposed method, four log anomaly detection baselines, three drift detection baselines, and the evaluation utilities for the paper. All experiments use chronological log-stream replay in an offline environment.
 
-| Stage | Description |
-|---|---|
-| 1. Log Preprocessing | Load Drain-parsed log events, mask variable fields, and group events into windows or HDFS block sessions. |
-| 2. Semantic Representation | Embed distinct messages using frozen MiniLM. Compute cosine similarity to training messages. |
-| 3. Sequence Modeling | Compress consecutive identical messages into runs. A Transformer processes semantic, repetition, temporal, and positional information using available event- and window-level labels. |
-| 4. Anomaly Scoring | Where event-level supervision is available, retain only run predictions whose evidence score is at least 0.8 for max-event scoring. Runs below the threshold may still influence contextual representations. HDFS uses the window head directly. |
-| 5. Drift Detection | Monitor unfiltered novelty or novelty filtered by minimum semantic similarity. Compare the recent 5-window mean with the preceding 50-window mean; raise an alarm after two consecutive threshold exceedances. |
-| 6. Drift Adaptation | When adaptation is enabled, starting with the first drift alarm, map unfamiliar retained run identities to their nearest training messages if similarity meets or exceeds the selected mapping threshold. Retain the same model parameters, repetition counts, temporal information, and anomaly threshold. |
+## Contents
 
-The evidence threshold is selected on BGL, the development dataset, and applied unchanged to Thunderbird and Spirit. Drift signal selection and adaptation configuration use controlled validation scenarios; anomaly and drift thresholds use unmodified validation data. No test labels are used for operational decisions.
+- [1. Installation and quick start](#1-installation-and-quick-start)
+- [2. Datasets and experimental protocol](#2-datasets-and-experimental-protocol)
+- [3. Our approach: DRFADLS](#3-our-approach-drfadls)
+- [4. Log anomaly detection baselines](#4-log-anomaly-detection-baselines)
+- [5. Drift detection baselines](#5-drift-detection-baselines)
+- [6. Reproducing the paper experiments](#6-reproducing-the-paper-experiments)
+- [7. Outputs and metrics](#7-outputs-and-metrics)
+- [8. Citation](#8-citation)
 
-The proposed model uses a three-layer Transformer with six attention heads, hidden dimension 192, dropout 0.1, and up to 128 compressed runs. Main training settings: AdamW, learning rate 5e-4, weight decay 1e-4, batch size 256, gradient clipping at 5.0, up to 30 epochs, cosine learning-rate schedule, and early stopping on validation AP with patience 5. Event and window loss weights are equal when both forms of supervision are available. See `config/track_s.yaml`.
+## 1. Installation and quick start
 
-## 2. Installation
+### 1.1 Get the code
 
-Run commands from the project directory containing `src/`, `config/`, and `Drift_Baselines/`.
+Run the following commands from a terminal:
+
+```bash
+git clone https://github.com/nayefroqaya/DDR.git
+cd DDR/temporal_slm_track_s_v1
+```
+
+All subsequent commands assume the working directory contains `src/`, `config/`, and `Drift_Baselines/`. If using an extracted archive, navigate directly to that project directory instead.
+
+| Component | Entry point | Configuration |
+|---|---|---|
+| Our approach | [src/run.py](src/run.py) | [config/track_s.yaml](config/track_s.yaml) |
+| Anomaly detection baselines | [Drift_Baselines/run_baselines.py](Drift_Baselines/run_baselines.py) | [Drift_Baselines/config_baselines.yaml](Drift_Baselines/config_baselines.yaml) |
+| Drift detection baselines | [Drift_Baselines/drift_baselines.py](Drift_Baselines/drift_baselines.py) (via the baseline runner) | [Drift_Baselines/config_baselines.yaml](Drift_Baselines/config_baselines.yaml) |
+
+### 1.2 Install dependencies
 
 ```bash
 python -m venv .venv
@@ -31,25 +46,29 @@ pip install -r Drift_Baselines/requirements.txt
 export PY=python
 ```
 
-A GPU is recommended for the real-data experiments, especially NeuralLog and LogFormer. The experiments reported in the paper use Ubuntu Linux, an AMD EPYC 7513 CPU (32 cores), and an NVIDIA A10 GPU (24 GB VRAM). The baseline drift detectors are self-contained Python implementations; River is not required.
+The paper experiments were conducted on Ubuntu Linux with an AMD EPYC 7513 (32 cores) and an NVIDIA A10 GPU (24 GB VRAM). A GPU is recommended for the real-data experiments, especially NeuralLog and LogFormer. River is not required: the drift baselines are implemented in Python inside this repository.
 
-Download pretrained baseline assets once:
+[Download the pretrained baseline assets](Drift_Baselines/download_assets.sh) and populate the MiniLM cache:
 
 ```bash
 bash Drift_Baselines/download_assets.sh
 python -c 'from sentence_transformers import SentenceTransformer; SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")'
 ```
 
-On offline compute nodes, use a previously populated model cache or local model directories. Set `encoder.name` in `config/track_s.yaml` and the relevant pretrained model paths in `Drift_Baselines/config_baselines.yaml` as necessary.
+For offline compute nodes, supply an existing model cache or local model directories. Configure `encoder.name` in the shared YAML and the corresponding asset paths in the baseline YAML if necessary.
 
-Synthetic-data smoke tests (do not reproduce the real-data results):
+### 1.3 Smoke tests
+
+Check the installation without downloading the log datasets:
 
 ```bash
 python tests/test_synthetic.py
 python Drift_Baselines/tests/test_baselines.py
 ```
 
-## 3. Datasets and experimental protocol
+These synthetic tests exercise the pipeline; they do not reproduce the numerical results in the paper.
+
+## 2. Datasets and experimental protocol
 
 BGL, HDFS, and Thunderbird are available from [Loghub](https://github.com/logpai/loghub) (Zhu et al., ISSRE 2023, [paper](https://doi.org/10.1109/ISSRE59848.2023.00071)). Spirit is available from the [USENIX Computer Failure Data Repository (CFDR)](https://www.usenix.org/cfdr-data) (Oliner and Stearley, DSN 2007, [paper](https://doi.org/10.1109/DSN.2007.103)).
 
@@ -60,11 +79,11 @@ BGL, HDFS, and Thunderbird are available from [Loghub](https://github.com/logpai
 | Thunderbird (TH_a) | `TH_1G` | 1 GB; up to 120 consecutive events |
 | Spirit (SP_a) | `SP_150MB_ratio` | 150 MB; up to 120 consecutive events |
 
-For datasets with event-level labels, a window is anomalous if at least one event is anomalous. HDFS has only block-level labels. The evidence gate is therefore not applied to HDFS.
+For datasets with event-level labels, a window is anomalous if at least one event is anomalous. HDFS has only block-level labels. The evidence gate is therefore not applied to HDFS. HDFS blocks that cross temporal partition boundaries are excluded.
 
-### 3.1 Chronological partitioning and data utilization
+### 2.1 Chronological partitioning and data utilization
 
-All methods use the same prepared train/validation/test data (60%/10%/30%). Drain parsing is performed before partitioning. Thus, these experiments establish chronological model evaluation, not strictly causal template extraction.
+All methods use the same prepared chronological train/validation/test partitions (target ratio: 60%/10%/30%). Drain parsing is performed before partitioning. Thus, these experiments establish chronological model evaluation, not strictly causal template extraction.
 
 | Partition | Purpose |
 |---|---|
@@ -74,9 +93,9 @@ All methods use the same prepared train/validation/test data (60%/10%/30%). Drai
 
 The leakage audit checks disjoint sequence identifiers and, when available, source-row overlap and event ordering. With strict event-order auditing enabled, overlapping event-order ranges cause failure. Audit results and dataset counts are recorded in `preflight_audit.json`. These checks do not remove the limitation of parsing before partitioning.
 
-### 3.2 Expected input layout
+### 2.2 Expected input layout
 
-The runners consume prepared, trusted pandas DataFrames (one row per log event), rather than generating the chronological partitions from raw logs. Exact reconstruction of the paper requires the corresponding prepared splits (or the preprocessing script and split manifests, with the original subset selections):
+The runners consume prepared, trusted pandas DataFrames (one row per log event), rather than generating the chronological partitions from raw logs. For exact reproduction, obtain the prepared splits used in the paper (or reconstruct them using the corresponding preprocessing code, original subset selections, and split manifests). The required layout is:
 
 ```text
 datasets/
@@ -86,13 +105,13 @@ datasets/
   SP_150MB_ratio/2_SP_150MB_ratio_Chrono_Splitted_Datasets/{train_df,val_df,test_df}.pkl
 ```
 
-Column names are configured under `columns` in `config/track_s.yaml`: `Node_block_id`, `EventTemplate`, `Content`, `_ParsedTimestamp`, `BinaryLabel`, `EventBinaryLabel` (where available), `EventOrder`, and `SourceRowId`. The latter two are needed for controlled drift generation and the corresponding provenance checks.
+Column names are configured under `columns` in [config/track_s.yaml](config/track_s.yaml): `Node_block_id`, `EventTemplate`, `Content`, `_ParsedTimestamp`, `BinaryLabel`, `EventBinaryLabel` (where available), `EventOrder`, and `SourceRowId`. The latter two are needed for controlled drift generation and the corresponding provenance checks.
 
-Use `datasets.root` in the shared configuration to set the data location for both the proposed method and baselines. Its default is `../datasets`. The proposed-method CLI also accepts `--dataset-root /abs/path/to/datasets`.
+Use `datasets.root` in the [shared configuration](config/track_s.yaml) to set the data location for both the proposed method and baselines. Its default is `../datasets`. The proposed-method CLI also accepts `--dataset-root /abs/path/to/datasets`.
 
-### 3.3 Controlled drift scenarios
+### 2.3 Controlled drift scenarios
 
-The same generator, `src/controlled_scenarios.py`, creates validation and test variants independently with seed 42. The prefix is `Service activity: ` (including its trailing space). The original window IDs, timestamps, order, and anomaly labels are preserved. Anomalous sequences and ineligible events (including shared source rows and events before the causal boundary) remain unchanged. Available template and raw-text fields are modified consistently.
+The same [scenario generator](src/controlled_scenarios.py) creates validation and test variants independently with seed 42. The prefix is `Service activity: ` (including its trailing space). The original window IDs, timestamps, order, and anomaly labels are preserved. Anomalous sequences and ineligible events (including shared source rows and events before the causal boundary) remain unchanged. Available template and raw-text fields are modified consistently.
 
 | Scenario | Definition |
 |---|---|
@@ -102,35 +121,118 @@ The same generator, `src/controlled_scenarios.py`, creates validation and test v
 
 Actual onset is the first modified window in completion order. The sudden-drift detection interval consists of 20 windows beginning at actual onset; the gradual-drift interval extends from actual onset to the scheduled transition end. The same trained model and anomaly threshold are used across A/B/C.
 
-## 4. Baseline implementations and configurations
+### 2.4 Reproducibility and supervision
 
-The reported anomaly-detection baselines are **DeepLog, LogRobust, NeuralLog, and LogFormer**. The drift-detection baselines are **ADWIN, Page–Hinkley, and KSWIN**. They are reimplementations in the shared experimental framework, based on the published architectures and available reference implementations; they are not unmodified executions of every original author's repository.
+The common evidence threshold `tau = 0.8` was informed by analysis on BGL. The BGL test stream was inspected during method design; its results should not be interpreted as a fully blind confirmation of this design choice. The gate setting is applied unchanged to Thunderbird and Spirit; HDFS uses window-level scoring. Automated model fitting, checkpoint selection, anomaly-threshold calibration, drift-signal selection, and adaptation-configuration selection respect the training and validation boundaries described above.
 
-### 4.1 Code and configuration locations
+The frozen message encoder also embeds test messages during inference. Ground-truth test labels are used to construct the controlled scenarios and compute evaluation metrics, not to make operational anomaly or drift decisions.
 
-| File | Purpose |
+Event-level annotations are available to DRFADLS on BGL, Thunderbird, and Spirit, whereas the learning-based comparison methods use window labels or normal-only training. The supervision-level ablation is therefore important when interpreting the anomaly detection comparison.
+
+## 3. Our approach: DRFADLS
+
+### 3.1 Method architecture
+
+The six stages share a reference vocabulary derived from training messages. A pretrained [all-MiniLM-L6-v2 sentence encoder](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) generates cached 384-dimensional embeddings and remains frozen throughout training and evaluation. Nearest-neighbor cosine similarity supplies the evidence score used by the gate, optional semantic filtering of novelty, and message reassignment.
+
+| Stage | Description |
 |---|---|
-| `config/track_s.yaml` | Shared data paths, column definitions, splits, controlled drift, and DRFADLS settings |
-| `Drift_Baselines/config_baselines.yaml` | Baseline architectures, optimizers, training budgets, pretrained assets, source-system assignments, seeds, and drift-detector parameter grids |
-| `Drift_Baselines/bl_models.py` | DeepLog, LogRobust, NeuralLog, and LogFormer architectures |
-| `Drift_Baselines/encoders.py` | Frozen BERT, sentence encoder, and FastText/TF-IDF representations |
-| `Drift_Baselines/common.py` | Shared sequence loading, leakage auditing, scenario construction, and input formatting |
-| `Drift_Baselines/run_baselines.py` | Baseline training, checkpoint selection, calibration, prediction, and output writing |
-| `Drift_Baselines/drift_baselines.py` | Self-contained Python drift detectors, sensitivity calibration, and signal selection |
-| `Drift_Baselines/show_results.py` | Result aggregation and table generation |
-| `Drift_Baselines/README.md` | Detailed reproduction notes and implementation differences |
+| 1. Log Preprocessing | Load Drain-parsed log events, mask variable fields, and group events into windows or HDFS block sessions. |
+| 2. Semantic Representation | Embed distinct messages using frozen MiniLM. Compute cosine similarity to training messages. |
+| 3. Sequence Modeling | Compress consecutive identical messages into runs. A Transformer processes semantic, repetition, temporal, and positional information using available event- and window-level labels. |
+| 4. Anomaly Scoring | Where event-level supervision is available, retain only run predictions whose evidence score is at least 0.8 for max-event scoring. Runs below the threshold may still influence contextual representations. HDFS uses the window head directly. |
+| 5. Drift Detection | Monitor unfiltered novelty or novelty filtered by minimum semantic similarity. Compare the recent 5-window mean with the preceding 50-window mean; raise an alarm after two consecutive threshold exceedances. |
+| 6. Drift Adaptation | When adaptation is enabled, starting with the first drift alarm, map unfamiliar retained run identities to their nearest training messages if similarity meets or exceeds the selected mapping threshold. Retain the same model parameters, repetition counts, temporal information, and anomaly threshold. |
 
-Use the above baseline runner for the reported comparisons. The additional reference models inside `src/run.py` (e.g., count-based classifiers and MiniLM-based LogRobust/LogFormer-style variants) are not the four reported anomaly-detection baselines.
+### 3.2 Source code
 
-### 4.2 Common anomaly-detection protocol
+| File | Role |
+|---|---|
+| [src/data.py](src/data.py) | Prepared data loading, leakage auditing, message masking, sequence construction |
+| [src/features.py](src/features.py) | Message embeddings, nearest-training-message similarity, feature construction and run compression |
+| [src/models.py](src/models.py) | Transformer sequence model, event and window heads, training and prediction |
+| [src/run.py](src/run.py) | Main experimental runner, scoring rules, validation-based selection, adaptation |
+| [src/drift.py](src/drift.py) | Novelty signals, short-window statistic, alarm calibration and drift metrics |
+| [src/controlled_scenarios.py](src/controlled_scenarios.py) | Reproducible sudden and gradual drift generation |
+| [config/track_s.yaml](config/track_s.yaml) | All model settings, dataset paths, seeds, and experimental parameters |
 
-- Use the same prepared chronological partitions, sequence IDs, labels, and controlled drift scenarios.
-- Train each learning-based anomaly model with seeds 0–4. LogFormer's shared source pretraining uses seed 123.
-- Use the same validation-based decision-threshold rule for the main comparisons, including DeepLog. This does not imply identical training supervision or model-specific checkpoint selection.
-- Freeze model parameters and anomaly thresholds before testing. No checkpoint is selected using test performance.
-- Preserve the original HDFS block labels and sequence IDs. Model-specific input truncation is documented below.
+### 3.3 Main configuration
 
-### 4.3 Anomaly-detection baseline configurations
+| Setting | Value |
+|---|---|
+| Encoder | Frozen MiniLM, 384-dimensional embeddings |
+| Sequence encoder | 3 Transformer layers, 6 attention heads, hidden dimension 192, dropout 0.1 |
+| Maximum sequence length | 128 compressed runs; first and last 64 retained when longer |
+| Training | AdamW, initial learning rate 5e-4, weight decay 1e-4, batch size 256 |
+| Training schedule | Cosine learning rate, gradient clipping 5.0, up to 30 epochs |
+| Checkpoint | Validation average precision (AP), patience 5 |
+| Loss | Weighted BCE; square-root inverse class ratio; equal event and window loss weights where event labels are available |
+| Evidence gate | Cosine similarity threshold 0.8; event-level scoring only |
+| Drift detector | Recent block 5, reference block 50, persistence 2, calibration margin 0.02 |
+| Mapping threshold | 0.7, 0.8, or 0.9, or adaptation disabled; selected on controlled validation streams |
+| Training seeds | 0, 1, 2, 3, 4 |
+
+For the anomaly score, the main method excludes explicit novelty features and uses the maximum eligible event prediction where fine-grained labels exist. An event below the gate cannot directly contribute to the maximum but remains in the sequence context. HDFS uses the window head directly.
+
+**Drift signal.** Candidates consist of unfiltered novelty and semantic novelty with minimum cosine similarities 0.9, 0.8, 0.7, or 0.6. A causal vocabulary grows after each window; a fixed vocabulary stays at its reference set. The signal is measured on original events before compression or reassignment.
+
+| Dataset | Main novelty signal | Vocabulary |
+|---|---|---|
+| BGL | Semantic (minimum similarity 0.9) | Causal |
+| HDFS | Unfiltered | Fixed |
+| Thunderbird | Unfiltered | Causal |
+| Spirit | Unfiltered | Causal |
+
+Select the signal on controlled validation B/C using detection success followed by mean detection delay. Ties favor the earliest candidate (causal unfiltered, causal semantic 0.9/0.8/0.7/0.6, then the corresponding fixed candidates). Calibrate the drift threshold on the original validation stream as its maximum short-window statistic (after warm-up where applicable) plus 0.02. Replay original validation as context before test-time drift monitoring.
+
+**Adaptation.** Starting with the first alarm, eligible unfamiliar retained runs may be reassigned to their nearest training messages. The mapping option is selected on validation B/C, independently for each trained model, using anomaly F1; ties favor no mapping and then the stricter threshold. The same trained model and anomaly decision threshold are retained. Run counts and temporal features are not recomputed.
+
+### 3.4 Run DRFADLS
+
+Run the complete experiment for all four datasets, five training seeds, and scenarios A/B/C:
+
+```bash
+bash run_ours_abc.sh
+```
+
+The script also aggregates the results and generates the adaptation comparison. Results are saved in `results_track_s_abc/<dataset>/`.
+
+Single-dataset example:
+
+```bash
+python src/run.py --config config/track_s.yaml --dataset HDFS --stage run \
+  --methods ours --experiments A B C --output-root results_track_s_abc
+```
+
+For a quick real-data check, add `--seeds 0` and use a separate output directory, such as `--output-root results_quick_ours`. The paper results use all five seeds.
+
+## 4. Log anomaly detection baselines
+
+Four established methods are reproduced in the shared PyTorch experimental framework. The links below identify the published methods and available external reference implementations. These are **reimplementations under the common evaluation protocol**, not verbatim executions of all original repositories.
+
+### 4.1 Methods and references
+
+| Baseline | Learning setting | Publication | Reference code |
+|---|---|---|---|
+| DeepLog | Normal-only next-event training; labeled validation for the common threshold | [Du et al., CCS 2017](https://doi.org/10.1145/3133956.3134015) | [LogADEmpirical reproduction](https://github.com/LogIntelligence/LogADEmpirical); [independent DeepLog implementation](https://github.com/Thijsvanede/DeepLog) |
+| LogRobust | Supervised window classification | [Zhang et al., ESEC/FSE 2019](https://doi.org/10.1145/3338906.3338931) | [LogADEmpirical reproduction](https://github.com/LogIntelligence/LogADEmpirical) |
+| NeuralLog | Supervised window classification | [Le and Zhang, ASE 2021](https://doi.org/10.1109/ASE51524.2021.9678773) | [NeuralLog reference repository](https://github.com/LogIntelligence/NeuralLog) |
+| LogFormer | Supervised source pretraining and target adapter tuning | [Guo et al., AAAI 2024](https://doi.org/10.1609/aaai.v38i1.27764) | [LogFormer reference repository](https://github.com/HC-Guo/LogFormer) |
+
+### 4.2 Implementation and configurations
+
+| File | Role |
+|---|---|
+| [Drift_Baselines/bl_models.py](Drift_Baselines/bl_models.py) | Four baseline architectures |
+| [Drift_Baselines/encoders.py](Drift_Baselines/encoders.py) | BERT, sentence encoder, and FastText/TF-IDF representations |
+| [Drift_Baselines/common.py](Drift_Baselines/common.py) | Shared data loading, scenario construction, and model input formatting |
+| [Drift_Baselines/run_baselines.py](Drift_Baselines/run_baselines.py) | Training, validation, threshold calibration, and test evaluation |
+| [Drift_Baselines/config_baselines.yaml](Drift_Baselines/config_baselines.yaml) | Executable hyperparameters, source assignments and seeds |
+| [Drift_Baselines/README.md](Drift_Baselines/README.md) | Detailed reproduction notes |
+
+All baselines use the same prepared chronological partitions, sequence IDs, evaluation labels and controlled scenarios. The learning-based models are evaluated over seeds 0–4; LogFormer's shared source pretraining uses seed 123. Anomaly thresholds for the main comparisons follow the same validation-based selection rule. Training supervision and model-specific checkpoint selection remain distinct.
+
+The four reported anomaly baselines must be run through `Drift_Baselines/run_baselines.py`. The additional simplified reference models in `src/run.py` are not the baselines reported in the paper.
 
 | Setting | DeepLog (CCS 2017) | LogRobust (ESEC/FSE 2019) | NeuralLog (ASE 2021) | LogFormer (AAAI 2024) |
 |---|---|---|---|---|
@@ -149,7 +251,7 @@ Use the above baseline runner for the reported comparisons. The additional refer
 
 The YAML configuration and actual implementation determine the precise executable settings. The DeepLog optimizer budget and LogRobust hidden size/layer count/dropout are reproduction choices where the original papers do not provide all required implementation details. NeuralLog and LogFormer settings follow the reference code as ported to the common PyTorch framework.
 
-### 4.4 Protocol and implementation differences
+### 4.3 Protocol and implementation differences
 
 - **DeepLog:** next-event prediction is trained exclusively on normal training windows. The event vocabulary contains training keys; unseen next-event keys receive the maximum rank. For the shared threshold rule, the window anomaly score is the largest observed next-event rank divided by K+1, where K is the number of training keys. The original top-9 rule is available separately. Although prediction learning uses normal windows only, the main comparison uses labeled validation data for threshold selection.
 - **LogRobust:** uses frozen FastText vectors with TF-IDF weighting. IDF is fitted on distinct training messages. A single global scalar, the mean nonzero training-message vector norm, rescales all embeddings. This training-only reproduction adjustment preserves vector direction and relative scale. The model uses a fixed ten-epoch budget.
@@ -167,7 +269,45 @@ The YAML configuration and actual implementation determine the precise executabl
 
 **Thresholds.** The main comparison uses `conservative_thr` (older name: `val_f1_conservative`): choose the highest validation threshold whose anomaly-class F1 is within 0.01 of the best validation F1. The alternative `max_f1_thr` uses the validation-F1-maximizing threshold. The `original` rule uses each classifier's native rule (probability 0.5 or DeepLog top-g). Test metrics for each rule are calculated on the same test data, not on the validation data.
 
-### 4.5 Drift-detection baseline configurations
+### 4.4 Run the anomaly detection baselines
+
+Run only the four anomaly detection baselines, across all datasets and scenarios:
+
+```bash
+python Drift_Baselines/run_baselines.py --dataset all \
+  --methods deeplog logrobust neurallog logformer \
+  --experiments A B C --no-drift --output-root results_baselines
+```
+
+For RQ1 alone, use `--experiments A`. For one method and dataset:
+
+```bash
+python Drift_Baselines/run_baselines.py --dataset HDFS \
+  --methods neurallog --experiments A --no-drift \
+  --output-root results_quick_baselines --seeds 0
+```
+
+The second command is a one-seed execution check, not the full paper experiment.
+
+## 5. Drift detection baselines
+
+### 5.1 Methods and references
+
+We reproduce the three statistical drift detectors in Python, using their published principles and the River implementations as references. **Neither DRFADLS nor the baseline runner imports River as a drift detection dependency.** This makes it possible to use the same data preparation, per-window signal construction, and validation selection protocol for all four detectors.
+
+| Detector | Publication | Reference implementation |
+|---|---|---|
+| ADWIN | [Bifet and Gavaldà, SDM 2007](https://doi.org/10.1137/1.9781611972771.42) | [River ADWIN](https://github.com/online-ml/river/blob/main/river/drift/adwin.py) |
+| Page–Hinkley | [Page, 1954](https://doi.org/10.1093/biomet/41.1-2.100); [Hinkley, 1971](https://doi.org/10.1093/biomet/58.3.509) | [River Page–Hinkley](https://github.com/online-ml/river/blob/main/river/drift/page_hinkley.py) |
+| KSWIN | [Raab et al., Neurocomputing 2020](https://doi.org/10.1016/j.neucom.2019.11.111) | [River KSWIN](https://github.com/online-ml/river/blob/main/river/drift/kswin.py) |
+
+Additional references: [River drift module](https://github.com/online-ml/river/tree/main/river/drift), [River documentation](https://riverml.xyz/latest/api/overview/), and [River paper, JMLR 2021](https://jmlr.org/papers/v22/20-1380.html).
+
+### 5.2 Implementation and configurations
+
+- [Drift_Baselines/drift_baselines.py](Drift_Baselines/drift_baselines.py): detector implementations, sensitivity calibration, signal selection and evaluation.
+- [Drift_Baselines/config_baselines.yaml](Drift_Baselines/config_baselines.yaml): detector parameters and candidate grids.
+- [src/drift.py](src/drift.py): shared novelty signal construction and metric definitions.
 
 The drift detectors operate independently of River, using the same novelty-signal construction, chronological processing order, candidate signal set, and validation selection criteria as DRFADLS. The selected signal and sensitivity parameter may differ between detectors and datasets.
 
@@ -188,116 +328,119 @@ Selection prioritizes the number of detected validation drift events, then the l
 
 These drift baselines are run once per dataset and scenario. KSWIN uses a fixed RNG seed; the other two detectors have no stochastic training. DRFADLS drift monitoring is also independent of the anomaly model's training seed.
 
-## 5. Running the experiments
+### 5.3 Run the drift detection baselines
 
-Result directories:
-
-| Directory | Contents |
-|---|---|
-| `results_track_s_abc/<dataset>/` | DRFADLS, experiments A/B/C |
-| `results_baselines/<dataset>/` | Four anomaly-detection baselines |
-| `results_driftdet/<dataset>/` | Three drift-detection baselines |
-
-### 5.1 Leakage audit
+No anomaly model retraining is required.
 
 ```bash
-for DS in TH_1G SP_150MB_ratio HDFS BGL; do
-  python src/run.py --config config/track_s.yaml --dataset "$DS" --stage check
-done
+python Drift_Baselines/run_baselines.py --dataset all --drift-only \
+  --detectors adwin page_hinkley kswin --experiments A B C \
+  --output-root results_driftdet
 ```
 
-### 5.2 Train and evaluate DRFADLS
-
-```bash
-bash run_ours_abc.sh
-```
-
-For a single dataset:
-
-```bash
-python src/run.py --config config/track_s.yaml --dataset BGL --stage run \
-    --methods ours --experiments A B C --output-root results_track_s_abc
-```
-
-Seeds 0–4 are the default. Use `--seeds 0` only for a quick check, not for reproduction of the full five-seed results.
-
-### 5.3 RQ1: Anomaly detection effectiveness
-
-Run the four reported anomaly baselines:
-
-```bash
-METHODS="deeplog logrobust neurallog logformer" bash Drift_Baselines/run_baselines.sh
-```
-
-For a single dataset and method:
-
-```bash
-python Drift_Baselines/run_baselines.py --dataset BGL \
-    --methods neurallog --experiments A B C --no-drift
-```
-
-Generate test-result tables with the main validation-based threshold rule:
-
-```bash
-python Drift_Baselines/show_results.py --root results_baselines \
-    --ours-root results_track_s_abc --rule conservative_thr \
-    --out results_baselines/ALL_BASELINES.csv
-```
-
-Use the Drift-Adaptive DRFADLS row (`ours__driftadapt`) and Experiment A for the main RQ1 comparison. Use `--rule original` for alternative baseline-native thresholds.
-
-### 5.4 RQ2: Label-free drift detection
+Equivalent shell entry point:
 
 ```bash
 DRIFT_ONLY=1 bash Drift_Baselines/run_baselines.sh
 ```
 
-Or for one dataset:
+The drift comparisons use the same candidate signal definitions and selection protocol, but individual detectors may select different candidates on validation streams. Therefore, the comparison is not necessarily a comparison of decision rules on an identical selected signal.
+
+## 6. Reproducing the paper experiments
+
+### 6.1 Verify the data
+
+Run the leakage audit before training:
 
 ```bash
-python Drift_Baselines/run_baselines.py --dataset BGL --drift-only \
-    --experiments A B C --output-root results_driftdet
+python src/run.py --config config/track_s.yaml --dataset all --stage check
 ```
 
-Aggregate the drift detector outputs:
+Check the output for every dataset, including sequence-ID overlap, source-row overlap and event ordering where the required metadata are available.
+
+### 6.2 RQ1 — Anomaly detection
+
+Run Sections 3.4 and 4.4. Use Experiment A and generate the comparative results:
+
+```bash
+python Drift_Baselines/show_results.py --root results_baselines \
+  --ours-root results_track_s_abc --rule conservative_thr \
+  --out results_baselines/ALL_BASELINES.csv
+```
+
+Use the `ours__driftadapt` row for the main comparison and the metrics for Experiment A. Drift monitoring remains enabled on the original stream, even though no artificial drift is introduced. Use `--rule original` when evaluating baseline-native thresholds instead of the shared main rule.
+
+### 6.3 RQ2 — Drift detection
+
+Run Sections 3.4 and 5.3, then compare the four detectors:
 
 ```bash
 python Drift_Baselines/show_results.py --root results_driftdet \
-    --ours-root results_track_s_abc --methods adwin page_hinkley kswin ours
+  --ours-root results_track_s_abc --methods adwin page_hinkley kswin ours
 ```
 
-### 5.5 RQ3: Drift adaptation
+Experiments B/C provide detection success and delay. Experiment A and the pre-change portions of B/C provide the false drift alarm rates.
 
-The Non-Adaptive (`ours`) and Drift-Adaptive (`ours__driftadapt`) variants share trained model weights and anomaly decision thresholds for each seed. The latter enables drift monitoring and the validation-selected mapping configuration. No additional model training is needed.
+### 6.4 RQ3 — Drift adaptation
+
+The main runner evaluates the Non-Adaptive (`ours`) and Drift-Adaptive (`ours__driftadapt`) variants with the same trained model and anomaly threshold. Extract their paired comparison without additional training:
 
 ```bash
 python src/adapt_compare.py --root results_track_s_abc \
-    --out results_track_s_abc/adaptation_comparison.csv
+  --out results_track_s_abc/adaptation_comparison.csv
 ```
 
-### 5.6 Ablations
+### 6.5 Ablation studies
 
-The main runner reports evidence-gating, scoring-threshold, and ensemble variants in `results_summary.csv`. The final-release experiment instructions include the following drift-signal and window-setting ablation commands. They require the corresponding scripts in the final source tree (earlier snapshots may not include them):
+Use separate output directories and retain the exact configuration for each ablation. The main runner reports several evidence-gate and scoring variants in `results_summary.csv`.
+
+- **Evidence gate and scoring:** compare ungated max-event scoring, gated max-event scoring for the configured `scoring.report_taus`, and window-head scoring. These variants reuse jointly trained model parameters.
+- **Supervision:** train a separate window-only model by copying `config/track_s.yaml` to `config/window_only.yaml` and setting `training.event_supervision: "off"`. Run the same command as in Section 3.4 with the new configuration and a distinct output root. HDFS already uses window-only supervision.
+- **Validation sensitivity:** to evaluate additional gate thresholds (e.g., 0.50, 0.60, and 0.70), include them in `scoring.report_taus` in a copied configuration. For the validation sensitivity figure, use the `val_f1` column of `results_per_seed.csv` with `threshold_rule=val_f1` and Experiment A; average that validation metric over seeds 0–4. Do not plot the test `f1` column.
+- **Threshold rule and ensemble:** extract the corresponding result variants from the main runner. The ensemble is distinct from independently averaging each metric across five runs.
+
+The two drift ablation utilities can be run without additional anomaly-model training:
 
 ```bash
-for DS in TH_1G SP_150MB_ratio HDFS BGL; do
-  python src/drift_signal_ablation.py --config config/track_s.yaml --dataset "$DS" \
-      --output-root results_ablation_novelty --original-root results_track_s_abc
-  python src/drift_window_ablation.py --config config/track_s.yaml --dataset "$DS" \
-      --output-root results_ablation_window --original-root results_track_s_abc
+for DS in BGL HDFS TH_1G SP_150MB_ratio; do
+  python src/drift_signal_ablation.py --config config/track_s.yaml \
+    --dataset "$DS" --output-root results_ablation_novelty \
+    --original-root results_track_s_abc
+  python src/drift_window_ablation.py --config config/track_s.yaml \
+    --dataset "$DS" --output-root results_ablation_window \
+    --original-root results_track_s_abc
 done
 ```
 
-Additional parse-free comparison:
+See [drift signal ablation](src/drift_signal_ablation.py) and [drift window ablation](src/drift_window_ablation.py).
+
+**Reproducing the fixed semantic-filtering rows:** the supplied signal-ablation script searches the full candidate set on validation for its `ours` variant, which can select unfiltered novelty. To reproduce the additional fixed-filtering comparisons in the manuscript, retain the exact variant configurations from those runs: BGL compares causal unfiltered with causal semantic (0.9); HDFS compares fixed unfiltered with fixed semantic (0.8); Thunderbird and Spirit compare causal unfiltered with causal semantic (0.8). Use these explicit candidate pairs rather than allowing a new full-candidate search for the supplementary semantic rows. Calibrate each candidate independently on validation. To run this specific comparison using the supplied script, copy it to `src/drift_signal_ablation_fixed.py`:
 
 ```bash
-python src/run.py --config config/track_s.yaml --dataset BGL --stage run \
-    --methods ours --message-source content_masked
+cp src/drift_signal_ablation.py src/drift_signal_ablation_fixed.py
 ```
 
-This changes the input message representation and does not replace the main parsed-log results.
+In that copy, replace the `variants = ...` dictionary (not the calibration or evaluation logic) with:
 
-## 6. Outputs and metric definitions
+```python
+mode = "fixed" if ds == "HDFS" else "causal"
+s_min = 0.9 if ds == "BGL" else 0.8
+variants = {"ours": [(mode, s_min)], "novelty": [(mode, None)]}
+```
+
+Then run:
+
+```bash
+for DS in BGL HDFS TH_1G SP_150MB_ratio; do
+  python src/drift_signal_ablation_fixed.py --config config/track_s.yaml \
+    --dataset "$DS" --output-root results_ablation_fixed_signal \
+    --original-root results_track_s_abc
+done
+```
+
+This recipe enforces the manuscript's comparison settings while retaining the existing detector and calibration code. The resulting CSV labels `ours` and `novelty` refer to the semantic and unfiltered signals respectively; they do not imply that the semantic signal was selected for the main experiments. Archive the exact script and CSV outputs used for the reported rows.
+
+## 7. Outputs and metrics
 
 | File | Contents |
 |---|---|
@@ -320,10 +463,11 @@ Each anomaly metric is computed separately over the complete test stream for eac
 - Detection (DD): at least one alarm within the prescribed detection interval; otherwise missed.
 - Detection rate (DDR): number of detected cases divided by the number of evaluated drift cases. The main comparison has eight cases (four datasets × two drift types).
 - Delay: the number of windows from the realized onset to the first alarm inside the detection interval. Zero means the first modified window; missed cases have undefined delay.
-- FA/1000: number of drift alarms per 1,000 pre-onset windows for B/C, or per 1,000 windows over the entire original stream for A. An alarm within the evaluation interval is counted operationally as a detection; its underlying cause is not independently verified.
+- FA/1000: number of drift alarms per 1,000 pre-onset windows for B/C, or per 1,000 windows over the entire original stream for A. Each window meeting the alarm condition counts as one alarm, including consecutive alarm-positive windows. An alarm within the evaluation interval is counted operationally as a detection; its underlying cause is not independently verified.
 - Post-change FAR (output column `post_change_far`): false-positive rate over normal windows after the defined detection interval, not necessarily after successful adaptation. It is undefined on Experiment A.
 
-## 7. Citation
+## 8. Citation
 
 Nayef Roqaya and Thorsten Papenbrock. *DRFADLS: Drift-Aware Log Anomaly Detection with Evidence-Gated Language Models.* Manuscript, 2026.
 
+Repository: [https://github.com/nayefroqaya/DDR](https://github.com/nayefroqaya/DDR)
