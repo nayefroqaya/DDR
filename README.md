@@ -64,7 +64,7 @@ The framework has six stages:
 2. Semantic representation using frozen [MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2).
 3. Run compression and Transformer-based sequence modeling.
 4. Evidence-gated anomaly scoring (cosine threshold 0.8); HDFS uses window-level scoring only.
-5. Label-free drift detection using temporal novelty with optional semantic filtering (recent/reference/persistence = 5/50/2).
+5. Label-free drift detection using temporal novelty with optional semantic filtering. The default configuration uses five recent windows, 50 reference windows, and two consecutive threshold exceedances to trigger a drift alarm (see `config/track_s.yaml` and Section 7.2).
 6. Alarm-triggered semantic reassignment without retraining or additional operational labels.
 
 Event-level annotations are used where available for DRFADLS, while the baseline models use window-level labels or normal-only training.
