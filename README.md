@@ -35,7 +35,7 @@ python Drift_Baselines/tests/test_baselines.py
 
 **Data sources:** [LogHub](https://github.com/logpai/loghub) (BGL, HDFS, Thunderbird) and [Computer Failure Data Repository](https://www.usenix.org/cfdr-data) (Spirit).
 
-Set `datasets.root` in [config/track_s.yaml](config/track_s.yaml) (default: `../datasets`). Each configured dataset folder must contain the prepared event-level DataFrames `train_df.pkl`, `val_df.pkl`, and `test_df.pkl`. Exact reproduction requires the original prepared partitions or equivalent preprocessing and split manifests, not just the raw datasets.
+Set `datasets.root` in config/track_s.yaml (config/track_s.yaml) (default: `../datasets`). Each configured dataset folder must contain the prepared event-level DataFrames `train_df.pkl`, `val_df.pkl`, and `test_df.pkl`. Exact reproduction requires the original prepared partitions or equivalent preprocessing and split manifests, not just the raw datasets.
 
 - Common chronological train/validation/test partitions: 60%/10%/30% target ratio. Drain parsing precedes partitioning; template extraction is not strictly causal.
 - Training uses training data; checkpoint selection and calibration use validation data. The common evidence threshold (0.8) was informed by analysis on BGL, whose test stream was inspected during design.
