@@ -29,7 +29,20 @@ export PY=python
 bash Drift_Baselines/download_assets.sh
 ```
 
-Run commands from `DDR/temporal_slm_track_s_v1`. Experiments use Ubuntu, AMD EPYC 7513 (32 cores), and NVIDIA A10 (24 GB).
+**Main working directory:** `DDR/temporal_slm_track_s_v1/`. Run all experiments and ablations from this folder.
+
+| Folder (relative to `DDR/`) | Purpose |
+|---|---|
+| `temporal_slm_track_s_v1/` | Main experimental project |
+| `temporal_slm_track_s_v1/src/` | DRFADLS and ablation scripts |
+| `temporal_slm_track_s_v1/Drift_Baselines/` | Anomaly and drift detection baselines |
+| `datasets/` | Raw logs, CSVs and prepared PKLs |
+| `sourceorder_drain_preprocess_v1/` | HDFS, Thunderbird and Spirit preprocessing |
+| `temporal_slm_chronological_v4_nodeaware/` | BGL preprocessing |
+
+The main project and prepared PKLs are sufficient for running the existing experiments. The two preprocessing projects are required only to regenerate the PKLs.
+
+Environment: Ubuntu, AMD EPYC 7513 (32 cores), NVIDIA A10 (24 GB).
 
 ## 2. Dataset preparation
 
@@ -192,6 +205,16 @@ python src/run.py --config config/track_s.yaml --dataset HDFS \
 
 ## 4. Anomaly detection baselines
 
+Both baseline groups are stored in `temporal_slm_track_s_v1/Drift_Baselines/` and use the same runner. The folder name covers **both anomaly and drift detection baselines**.
+
+| File / option | Purpose |
+|---|---|
+| `bl_models.py`, `encoders.py` | Anomaly detection models and representations |
+| `drift_baselines.py` | Drift detection algorithms |
+| `run_baselines.py` | Common runner |
+| `--no-drift` | Run anomaly detection baselines only |
+| `--drift-only` | Run drift detection baselines only |
+
 | Method | Training | Paper | Reference code |
 |---|---|---|---|
 | DeepLog | Normal-only | [CCS 2017](https://doi.org/10.1145/3133956.3134015) | [LogADEmpirical](https://github.com/LogIntelligence/LogADEmpirical) |
@@ -206,10 +229,14 @@ All methods use the same validation-based threshold rule (0.01).
 ```bash
 python Drift_Baselines/run_baselines.py --dataset all \
   --methods deeplog logrobust neurallog logformer \
-  --experiments A B C --no-drift --output-root results_baselines
+  --experiments A --no-drift --output-root results_baselines
 ```
 
+This runs the RQ1 comparison (Exp. A). Use `--experiments A B C` to evaluate these same anomaly detectors on all three scenarios.
+
 ## 5. Drift detection baselines
+
+Use the same runner with `--drift-only` for RQ2.
 
 | Detector | Original research | Reference code |
 |---|---|---|
