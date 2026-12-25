@@ -236,7 +236,6 @@ Average anomaly metrics independently over five seeds, then over the four datase
 
 For verification, Tables 2–5 report the main results: mean anomaly F1 = 0.974; drift detected in 7/8 scenarios, with delays of 2/5 on HDFS and 1/1 on both Thunderbird and Spirit (sudden/gradual). BGL sudden drift is missed and gradual drift has a delay of 30,925 windows. On HDFS, adaptation restores F1 to 0.927 under both drift scenarios.
 
-Archive the exact source subsets, partition assignments and audit manifests, configurations, source-code revision, and per-seed result files alongside the release used for submission.
 
 ## Citation
 
