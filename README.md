@@ -244,7 +244,7 @@ Use the same runner with `--drift-only` for RQ2.
 | Page–Hinkley | [Page, 1954](https://doi.org/10.1093/biomet/41.1-2.100), [Hinkley, 1971](https://doi.org/10.1093/biomet/58.3.509) | [River Page–Hinkley](https://github.com/online-ml/river/blob/main/river/drift/page_hinkley.py) |
 | KSWIN | [Raab et al., 2020](https://doi.org/10.1016/j.neucom.2019.11.111) | [River KSWIN](https://github.com/online-ml/river/blob/main/river/drift/kswin.py) |
 
-Recent studies: [Karolczak and Stefanowski (2026), Explaining Data Changes with Prototypes](https://doi.org/10.1016/j.inffus.2025.103602); [Kahraman (2026), The Effect of Concept Drift Type on the Performance of Drift Detection Algorithms](https://doi.org/10.54569/aair.2093518); [Oliveira and Silva (2026), TPDM-AR](https://doi.org/10.1016/j.mex.2026.103966).
+** Notes ** Although these baselines are relatively old, they remain widely used as standard benchmarks in this field.
 
 Independent Python reproductions using River as reference; no River dependency. ADWIN uses bounded explicit cut testing. All detectors share candidate signals and validation selection (detection success, then mean delay; predefined tie order).
 
